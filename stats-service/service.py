@@ -956,7 +956,7 @@ def main():
     collector = Collector(store, config, stop)
     collector.start()
     discovery = None
-    if config.get('discover_hosts', Path('/etc/config/dhcp').exists()):
+    if config.get('discover_hosts', bool(config.get('router_dhcp')) or Path('/etc/config/dhcp').exists()):
         from discovery import HostDiscovery
         discovery = HostDiscovery(store, config, stop)
         discovery.start()
