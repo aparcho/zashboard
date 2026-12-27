@@ -146,19 +146,32 @@ class HostDiscovery(threading.Thread):
             except ValueError:pass
         router=self.config.get('router_dhcp')
         if router:
-            from router_dhcp import fetch_router_dhcp
+            import router_dhcp
             try:
-                records=fetch_router_dhcp(router)
+                if getattr(router_dhcp.fetch_router_dhcp, '__module__', '') == 'router_dhcp':
+                    records, meta = router_dhcp.fetch_router_snapshot(router)
+                else:
+                    records, meta = router_dhcp.fetch_router_dhcp(router), {}
                 if self.stop.is_set():return
+                had_error = False
                 with self.store.lock,self.store.db:
+                    had_error = self.store.meta('router_dhcp_error_at') is not None
                     self.store.set_meta('router_dhcp_cache',records)
                     self.store.set_meta('router_dhcp_synced_at',time.time())
                     self.store.set_meta('router_dhcp_error_at',None)
+                if had_error and hasattr(self.store, 'record_timeline'):
+                    self.store.record_timeline('system', 'dhcp_recovered', 'ok', '主路由 DHCP 同步恢复', f"已同步 {len(records)} 条记录")
+                if meta.get('wan_ip') and hasattr(self.store, 'update_wan_ip'):
+                    self.store.update_wan_ip(meta['wan_ip'])
             except Exception:
                 if self.stop.is_set():return
+                was_ok = False
                 with self.store.lock,self.store.db:
+                    was_ok = self.store.meta('router_dhcp_error_at') is None
                     records=self.store.meta('router_dhcp_cache',[])
                     self.store.set_meta('router_dhcp_error_at',time.time())
+                if was_ok and hasattr(self.store, 'record_timeline'):
+                    self.store.record_timeline('system', 'dhcp_error', 'warn', '主路由 DHCP 同步失败', '已保留上次同步的设备名称名单')
             # 路由器 DHCP 的 MAC/IP 关系为名称权威来源；邻居表只补充同 MAC 的其他地址。
             links.update({r['ip']:r['mac'] for r in records})
             addresses=list(set(addresses)|{r['ip'] for r in records})

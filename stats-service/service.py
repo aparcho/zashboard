@@ -184,7 +184,12 @@ class Store:
           source_ip TEXT NOT NULL, upload INTEGER NOT NULL, download INTEGER NOT NULL,
           PRIMARY KEY(month,device,source_ip));
         CREATE TABLE IF NOT EXISTS device_origins(device TEXT PRIMARY KEY, origin TEXT NOT NULL);
-        PRAGMA user_version=5;
+        CREATE TABLE IF NOT EXISTS timeline_events(id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts REAL NOT NULL, grp TEXT NOT NULL, kind TEXT NOT NULL, tone TEXT NOT NULL,
+          device TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS idx_timeline_ts ON timeline_events(ts DESC);
+        CREATE INDEX IF NOT EXISTS idx_timeline_grp_ts ON timeline_events(grp, ts DESC);
+        PRAGMA user_version=6;
         ''')
 
         with self.db:
@@ -217,6 +222,23 @@ class Store:
                         [(*k, v[0], v[1]) for k, v in app_rows.items()],
                     )
                 self.set_meta('app_hourly_migrated', True)
+            if not self.meta('timeline_migrated'):
+                kind_map = {
+                    'baseline': ('ok', '统计服务冷启动建立基线', '首次采样不导入启动前历史'),
+                    'reset': ('warn', 'Mihomo 内核重启或计数重置', '已重新建立采样基线'),
+                    'gap': ('warn', '采样间隔异常或重连恢复', '断线期间不回填，已重建基线'),
+                    'fetch_error': ('bad', 'Mihomo 接口请求失败', '采集暂时中断'),
+                }
+                rows = []
+                for r in self.db.execute('SELECT at,kind FROM events ORDER BY at ASC'):
+                    tone, title, detail = kind_map.get(r['kind'], ('warn', f"系统事件：{r['kind']}", ''))
+                    rows.append((r['at'], 'system', r['kind'], tone, '', title, detail))
+                if rows:
+                    self.db.executemany(
+                        'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
+                        rows,
+                    )
+                self.set_meta('timeline_migrated', True)
 
         # 内存快照与批量落盘缓冲；避免每秒全量删插 snapshots 表和频繁 fsync。
         self._snapshots = {
@@ -231,6 +253,12 @@ class Store:
         self._pending_app_hourly = {}
         self._pending_coverage = {}
         self._pending_events = []
+        self._pending_timeline = []
+        self._proxy_now = {}
+        self._proxy_now_ready = False
+        self._presence = {}
+        self._presence_ready = False
+        self._discovery_seeded = False
         self._checkpoint = self.meta('checkpoint')
         self._chain_since = self.meta('chain_since')
         self._interrupted = bool(self.meta('interrupted', False))
@@ -285,6 +313,12 @@ class Store:
                 if self._pending_events:
                     self.db.executemany('INSERT INTO events VALUES (?,?)', self._pending_events)
                     self._pending_events.clear()
+                if self._pending_timeline:
+                    self.db.executemany(
+                        'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
+                        self._pending_timeline,
+                    )
+                    self._pending_timeline.clear()
                 if self._pending_chain:
                     self.db.executemany(
                         '''INSERT INTO chain_totals VALUES (?,?,?) ON CONFLICT(name)
@@ -356,6 +390,7 @@ class Store:
                     self.db.execute('DELETE FROM app_hourly WHERE hour < ?', (summary_cutoff,))
                     self.db.execute('DELETE FROM coverage WHERE minute < ?', (summary_cutoff,))
                     self.db.execute('DELETE FROM events WHERE at < ?', (summary_cutoff,))
+                    self.db.execute('DELETE FROM timeline_events WHERE ts < ?', (summary_cutoff,))
                     self.set_meta('last_prune', now)
             self._dirty = False
             self._version += 1
@@ -382,8 +417,14 @@ class Store:
             recovery = bool(self._interrupted)
             baseline = cold or gap or reset or recovery
             if baseline:
-                self._pending_events.append((now, 'baseline' if cold else 'reset' if reset else 'gap'))
+                ev_kind = 'baseline' if cold else 'reset' if reset else 'gap'
+                self._pending_events.append((now, ev_kind))
+                if ev_kind == 'reset':
+                    self._pending_timeline.append((now, 'system', 'reset', 'warn', '', 'Mihomo 内核重启或计数重置', '已重新建立采样基线'))
+                elif ev_kind == 'gap':
+                    self._pending_timeline.append((now, 'system', 'gap', 'warn', '', '采样间隔异常或重连恢复', '断线期间不回填，已重建基线'))
             bindings = {r['ip']: r['device'] for r in self.db.execute('SELECT ip,device FROM bindings WHERE until IS NULL')}
+            device_names = {r['id']: r['name'] for r in self.db.execute('SELECT id,name FROM devices')}
             nodes = {r['node']: (r['entry_vps'], r['exit_vps']) for r in self.db.execute('SELECT node,entry_vps,exit_vps FROM nodes')}
             minute = int(now // 60) * 60
             hour = int(now // 3600) * 3600
@@ -392,6 +433,7 @@ class Store:
                 self._target_cap_minute = minute
                 self._minute_targets.clear()
             observed_up = observed_down = 0
+            active_devices = {}
             next_snapshots = {}
             for c in connections:
                 cid = c['id']
@@ -407,12 +449,16 @@ class Store:
                     down = max(0, cur_down - old[1]) if old else cur_down
                 observed_up += up
                 observed_down += down
+                m = c.get('metadata') or {}
+                raw_src = m.get('sourceIP', '')
+                try:
+                    source = ip(raw_src)
+                except ValueError:
+                    source = str(raw_src or '本机/未知')[:128]
+                dev_id = bindings.get(source, '')
+                if dev_id:
+                    active_devices[dev_id] = (device_names.get(dev_id, source), source)
                 if up or down:
-                    m = c.get('metadata') or {}
-                    try:
-                        source = ip(m.get('sourceIP', ''))
-                    except ValueError:
-                        source = str(m.get('sourceIP') or '本机/未知')[:128]
                     chain = c.get('chains') or []
                     # Each connection contributes once to every actual chain member.
                     # Nested groups overlap; never sum these counters into global totals.
@@ -429,7 +475,6 @@ class Store:
                     direct = node.upper() in DIRECT_NODE_NAMES
                     entry = mapping[0] if mapping else ('不适用' if direct else UNKNOWN)
                     exit_ = mapping[1] if mapping else ('不适用' if direct else UNKNOWN)
-                    dev_id = bindings.get(source, '')
                     raw_dst = str(m.get('destinationIP') or '未知')[:128]
                     raw_host = str(m.get('host') or '')[:512]
                     app_cat = classify_host(raw_host or raw_dst, self.app_domain_rules)
@@ -455,6 +500,7 @@ class Store:
                     prev_ah = self._pending_app_hourly.get(ah_key)
                     self._pending_app_hourly[ah_key] = (prev_ah[0] + up, prev_ah[1] + down, prev_ah[2] + conn_inc) if prev_ah else (up, down, conn_inc)
             self._snapshots = next_snapshots
+            self._observe_presence_locked(active_devices, now)
             # Global deltas and attributed deltas are independent: never manufacture per-device traffic.
             total_up = 0 if baseline else payload['uploadTotal'] - previous['uploadTotal']
             total_down = 0 if baseline else payload['downloadTotal'] - previous['downloadTotal']
@@ -478,10 +524,143 @@ class Store:
             at = time.time() if now is None else now
             if not self._interrupted:
                 self._pending_events.append((at, 'fetch_error'))
+                self._pending_timeline.append((at, 'system', 'fetch_error', 'bad', '', 'Mihomo 接口请求失败', '采集暂时中断'))
             self._interrupted = True
             self._last_error_at = at
             self._dirty = True
             self.flush()
+
+    def _format_duration(self, seconds):
+        sec = max(0, int(seconds))
+        if sec < 60:
+            return f'{sec} 秒'
+        mins = sec // 60
+        if mins < 60:
+            return f'{mins} 分钟'
+        hrs, rem = divmod(mins, 60)
+        if hrs < 24:
+            return f'{hrs} 小时 {rem} 分钟' if rem else f'{hrs} 小时'
+        days, rem_h = divmod(hrs, 24)
+        return f'{days} 天 {rem_h} 小时'
+
+    def _observe_presence_locked(self, active_devices, now, offline_grace=180):
+        if not self._presence_ready:
+            for dev_id, (name, src_ip) in active_devices.items():
+                self._presence[dev_id] = {'online': True, 'since': now, 'last_seen': now, 'name': name, 'ip': src_ip}
+            self._presence_ready = True
+            return
+        for dev_id, (name, src_ip) in active_devices.items():
+            state = self._presence.get(dev_id)
+            if not state or not state['online']:
+                self._presence[dev_id] = {'online': True, 'since': now, 'last_seen': now, 'name': name, 'ip': src_ip}
+                self._pending_timeline.append((now, 'presence', 'online', 'ok', dev_id, name, f'设备上线 ({src_ip})'))
+            else:
+                state['last_seen'] = now
+                state['name'] = name
+                state['ip'] = src_ip
+        for dev_id, state in list(self._presence.items()):
+            if state['online'] and now - state['last_seen'] >= offline_grace:
+                state['online'] = False
+                dur = self._format_duration(state['last_seen'] - state['since'])
+                self._pending_timeline.append((now, 'presence', 'offline', 'off', dev_id, state['name'], f'设备离线 · 本次在线 {dur}'))
+
+    def record_timeline(self, grp, kind, tone, title, detail='', device='', ts=None):
+        at = time.time() if ts is None else float(ts)
+        with self.lock, self.db:
+            self.db.execute(
+                'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
+                (at, grp, kind, tone, device or '', str(title)[:200], str(detail)[:500]),
+            )
+            self._version += 1
+
+    def update_wan_ip(self, wan_ip, now=None):
+        cand = str(wan_ip or '').strip()
+        if not cand:
+            return
+        at = time.time() if now is None else float(now)
+        with self.lock, self.db:
+            prev = self.meta('last_wan_ip', '')
+            if prev == cand:
+                return
+            self.set_meta('last_wan_ip', cand)
+            if prev:
+                self.db.execute(
+                    'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
+                    (at, 'wan', 'wan_ip_change', 'warn', '', '宽带公网 IP 变更', f'{prev} → {cand}'),
+                )
+                self._version += 1
+
+    def observe_proxy_groups(self, proxies_payload, now=None):
+        proxies = (proxies_payload or {}).get('proxies')
+        if not isinstance(proxies, dict):
+            return
+        at = time.time() if now is None else float(now)
+        current = {}
+        for name, item in proxies.items():
+            if not isinstance(item, dict) or name == 'GLOBAL':
+                continue
+            if item.get('all') and isinstance(item.get('now'), str) and item['now']:
+                current[name] = item['now']
+        with self.lock:
+            if not self._proxy_now_ready:
+                self._proxy_now = current
+                self._proxy_now_ready = True
+                return
+            changes = []
+            for group, new_now in current.items():
+                old_now = self._proxy_now.get(group)
+                if old_now and old_now != new_now:
+                    changes.append((at, 'route', 'proxy_switch', 'blue', '', f'{group} 切换节点', f'{old_now} → {new_now}'))
+            self._proxy_now = current
+            if changes:
+                with self.db:
+                    self.db.executemany(
+                        'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
+                        changes,
+                    )
+                    self._version += 1
+
+    def timeline(self, params):
+        now = time.time()
+        since = float(params.get('since', [now - 7 * 86400])[0])
+        until = float(params.get('until', [now + 1])[0])
+        if since < 0 or until < since:
+            raise ValueError('时间范围无效')
+        grp = params.get('group', [''])[0].strip()
+        if grp and grp not in ('presence', 'ip', 'wan', 'route', 'operation', 'system'):
+            raise ValueError('事件分类无效')
+        device = params.get('device', [''])[0].strip()
+        keyword = params.get('q', [''])[0].strip().lower()
+        limit = max(1, min(300, int(params.get('limit', ['120'])[0])))
+        if self._dirty:
+            self.flush()
+        where = ['ts>=?', 'ts<=?']
+        args = [since, until]
+        if grp:
+            where.append('grp=?')
+            args.append(grp)
+        if device:
+            where.append('device=?')
+            args.append(device)
+        if keyword:
+            where.append('(LOWER(title) LIKE ? OR LOWER(detail) LIKE ?)')
+            like = f'%{keyword}%'
+            args.extend([like, like])
+        condition = ' AND '.join(where)
+        with self.read_conn() as db:
+            names = {r['id']: r['name'] for r in db.execute('SELECT id,name FROM devices')}
+            rows = [dict(r) for r in db.execute(
+                f'SELECT id,ts,grp,kind,tone,device,title,detail FROM timeline_events WHERE {condition} ORDER BY ts DESC, id DESC LIMIT ?',
+                [*args, limit + 1],
+            )]
+            has_more = len(rows) > limit
+            entries = rows[:limit]
+            for e in entries:
+                if e['device'] and e['device'] in names:
+                    e['device_name'] = names[e['device']]
+            next_until = entries[-1]['ts'] - 0.0001 if has_more and entries else 0
+            wan_ip = self.meta('last_wan_ip', '', conn=db)
+            return dict(entries=entries, next=next_until, wan_ip=wan_ip)
 
     def status_snapshot(self, config):
         with self.read_conn() as db:
@@ -535,6 +714,10 @@ class Store:
                 self.db.execute('UPDATE bindings SET until=? WHERE ip=? AND until IS NULL', (now, address))
             for address in set(addresses) - current:
                 self.db.execute('INSERT INTO bindings VALUES (?,?,?,NULL)', (address, device_id, now))
+            self.db.execute(
+                'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
+                (now, 'operation', 'device_save', 'blue', device_id, f'更新设备绑定：{name}', f'关联 {len(addresses)} 个地址' if addresses else '已解除全部地址绑定'),
+            )
             self._version += 1
         return device_id
 
@@ -567,6 +750,12 @@ class Store:
                 self.db.execute('INSERT OR REPLACE INTO device_origins VALUES (?,?)', (device, record['source']))
                 if not current_id:
                     self.db.execute('INSERT INTO bindings VALUES (?,?,?,NULL)', (address, device, now))
+                    if self._discovery_seeded:
+                        self.db.execute(
+                            'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
+                            (now, 'ip', 'ip_change', 'blue', device, name, f"新分配地址 {address}（{record['source']}）"),
+                        )
+            self._discovery_seeded = True
 
     def group_totals(self, month=None, interval=1):
         month = month or month_key()
@@ -636,8 +825,13 @@ class Store:
         if not node:
             raise ValueError('请输入完整节点名称')
         with self.lock, self.db:
-            self.db.execute('INSERT OR REPLACE INTO nodes VALUES (?,?,?)', (
-                node, text(data.get('entry_vps', '')) or UNKNOWN, text(data.get('exit_vps', '')) or UNKNOWN))
+            entry_val = text(data.get('entry_vps', '')) or UNKNOWN
+            exit_val = text(data.get('exit_vps', '')) or UNKNOWN
+            self.db.execute('INSERT OR REPLACE INTO nodes VALUES (?,?,?)', (node, entry_val, exit_val))
+            self.db.execute(
+                'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
+                (time.time(), 'operation', 'node_save', 'blue', '', f'更新节点映射：{node}', f'{entry_val} → {exit_val}'),
+            )
             self._version += 1
 
     def configure_vps(self, paths, rules=None, auto_parse=True):
@@ -919,6 +1113,7 @@ class Collector(threading.Thread):
         self.store, self.config, self.stop = store, config, stop
         self.policies = {}
         self.rules_at = 0
+        self.proxies_at = 0
         # 默认每 5 秒批量落盘一次；极短间隔（如测试 0.2s）按比例缩短。
         default_flush = min(5.0, max(1.0, float(config['interval']) * 5.0))
         self.flush_interval = max(0.0, float(config.get('flush_interval', default_flush)))
@@ -950,6 +1145,12 @@ class Collector(threading.Thread):
                             self.rules_at = time.time()
                         except Exception:
                             # Rule lookup is supplemental; chain fallback remains available.
+                            pass
+                    if time.time() - self.proxies_at > 5:
+                        try:
+                            self.store.observe_proxy_groups(self.fetch('/proxies'))
+                            self.proxies_at = time.time()
+                        except Exception:
                             pass
                     should_flush = self.flush_interval <= 0 or (started - self.last_flush >= self.flush_interval)
                     self.store.sample(self.fetch('/connections'), self.policies, interval=self.config['interval'], commit=should_flush)
@@ -1067,6 +1268,8 @@ def make_handler(store, config):
                     self.reply(200, store.device_usage(parse_qs(urlsplit(self.path).query).get('month', [None])[0]))
                 elif path == '/api/stats/summary':
                     self.reply(200, store.query(parse_qs(urlsplit(self.path).query)))
+                elif path == '/api/stats/timeline':
+                    self.reply(200, store.timeline(parse_qs(urlsplit(self.path).query)))
                 elif path == '/api/stats/devices':
                     self.reply(200, store.devices())
                 elif path == '/api/stats/nodes':

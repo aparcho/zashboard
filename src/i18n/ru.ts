@@ -4,6 +4,7 @@ const ru: LANG_MESSAGE = {
   trafficStatistics: '累计统计连接',
   clientHostname: 'Исходный хост',
   trafficStats: '流量统计',
+  timeline: 'Хронология',
   setup: 'Настройка',
   overview: 'Обзор',
   proxies: 'Прокси',

@@ -1,5 +1,6 @@
 import {
   ArrowsRightLeftIcon,
+  ClockIcon,
   Cog6ToothIcon,
   CubeTransparentIcon,
   DocumentTextIcon,
@@ -263,12 +264,14 @@ export enum ROUTE_NAME {
   logs = 'logs',
   rules = 'rules',
   trafficStats = 'trafficStats',
+  timeline = 'timeline',
   settings = 'settings',
   setup = 'setup',
 }
 
 export const ROUTE_ICON_MAP = {
   [ROUTE_NAME.trafficStats]: Squares2X2Icon,
+  [ROUTE_NAME.timeline]: ClockIcon,
   [ROUTE_NAME.overview]: Squares2X2Icon,
   [ROUTE_NAME.proxies]: GlobeAltIcon,
   [ROUTE_NAME.connections]: ArrowsRightLeftIcon,

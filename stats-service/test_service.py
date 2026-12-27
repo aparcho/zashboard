@@ -174,7 +174,7 @@ class AccountingTests(unittest.TestCase):
             s.db.execute('PRAGMA user_version=1')
             s.db.commit(); s.db.close()
             s = Store(path)
-            self.assertEqual(s.db.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(s.db.execute('PRAGMA user_version').fetchone()[0], 6)
             self.assertEqual(s.db.execute('SELECT COUNT(*) FROM chain_totals').fetchone()[0], 0)
             s.sample(payload(20, 40, connection(20, 40)), now=102)
             self.assertEqual(s.db.execute('SELECT download FROM chain_totals WHERE name=?', ('YouTube',)).fetchone()[0], 20)
@@ -383,6 +383,39 @@ class AccountingTests(unittest.TestCase):
         mac_dev = next(d for d in usage['devices'] if d['id'] == dev_id)
         self.assertEqual(mac_dev['download'], 240)
         self.assertEqual(len(mac_dev['ips']), 2)
+        s.close()
+
+    def test_timeline_events_wan_proxy_presence_and_pagination(self):
+        from router_dhcp import parse_snapshot_with_meta
+        s = Store(':memory:')
+        dev_id = s.save_device({'name': 'iPhone', 'ips': ['192.168.50.72']}, now=1000)
+        # 策略组切换：首次基线不记录，二次变化记录
+        s.observe_proxy_groups({'proxies': {'Proxy': {'all': ['A', 'B'], 'now': 'A'}}}, now=1001)
+        s.observe_proxy_groups({'proxies': {'Proxy': {'all': ['A', 'B'], 'now': 'B'}}}, now=1002)
+        # WAN 公网 IP 变更：首次基线，二次变更记录
+        _, meta = parse_snapshot_with_meta('ZASH_DHCP_V1\n\nZASH_LEASES\n\nZASH_WAN\n1.2.3.4\nZASH_END\n')
+        self.assertEqual(meta['wan_ip'], '1.2.3.4')
+        s.update_wan_ip('1.2.3.4', now=1003)
+        s.update_wan_ip('5.6.7.8', now=1004)
+        # 设备上线与离线（超过 180s 无活动）
+        s.sample(payload(0, 0), now=1005)
+        s.sample(payload(10, 20, connection(10, 20, id='p1', source='192.168.50.72')), now=1006)
+        s.sample(payload(10, 20), now=1200)
+        res = s.timeline({'since': ['900'], 'until': ['1300'], 'limit': ['20']})
+        kinds = [e['kind'] for e in res['entries']]
+        self.assertIn('device_save', kinds)
+        self.assertIn('proxy_switch', kinds)
+        self.assertIn('wan_ip_change', kinds)
+        self.assertIn('online', kinds)
+        self.assertIn('offline', kinds)
+        self.assertEqual(res['wan_ip'], '5.6.7.8')
+        # 分类过滤
+        wan_only = s.timeline({'since': ['900'], 'until': ['1300'], 'group': ['wan']})
+        self.assertEqual(len(wan_only['entries']), 1)
+        self.assertIn('1.2.3.4 → 5.6.7.8', wan_only['entries'][0]['detail'])
+        # 设备过滤
+        dev_only = s.timeline({'since': ['900'], 'until': ['1300'], 'device': [dev_id]})
+        self.assertTrue(all(e['device'] == dev_id for e in dev_only['entries']))
         s.close()
 
 
