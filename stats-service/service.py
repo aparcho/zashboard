@@ -258,6 +258,7 @@ class Store:
         self._proxy_now_ready = False
         self._presence = {}
         self._presence_ready = False
+        self._router_presence_ready = False
         self._discovery_seeded = False
         self._checkpoint = self.meta('checkpoint')
         self._chain_since = self.meta('chain_since')
@@ -544,6 +545,8 @@ class Store:
         return f'{days} 天 {rem_h} 小时'
 
     def _observe_presence_locked(self, active_devices, now, offline_grace=180):
+        # 当已接入主路由物理在线列表时，离线防抖缩短至 90s（双源任一在线即保活，既灵敏又防静默误报）。
+        grace = 90 if self._router_presence_ready else offline_grace
         if not self._presence_ready:
             for dev_id, (name, src_ip) in active_devices.items():
                 self._presence[dev_id] = {'online': True, 'since': now, 'last_seen': now, 'name': name, 'ip': src_ip}
@@ -559,10 +562,55 @@ class Store:
                 state['name'] = name
                 state['ip'] = src_ip
         for dev_id, state in list(self._presence.items()):
-            if state['online'] and now - state['last_seen'] >= offline_grace:
+            if state['online'] and now - state['last_seen'] >= grace:
                 state['online'] = False
                 dur = self._format_duration(state['last_seen'] - state['since'])
                 self._pending_timeline.append((now, 'presence', 'offline', 'off', dev_id, state['name'], f'设备离线 · 本次在线 {dur}'))
+
+    def update_router_presence(self, online_clients, now=None):
+        """融合主路由 AiMesh 物理在线列表（Wi-Fi 频段/RSSI/有线），避免设备静默误报离线。"""
+        if not isinstance(online_clients, dict) or not online_clients:
+            return
+        at = time.time() if now is None else float(now)
+        with self.lock:
+            bindings = {r['ip']: r['device'] for r in self.db.execute('SELECT ip,device FROM bindings WHERE until IS NULL')}
+            device_names = {r['id']: r['name'] for r in self.db.execute('SELECT id,name FROM devices')}
+            events_to_write = []
+            for mac, info in online_clients.items():
+                src_ip = info.get('ip') or ''
+                dev_id = bindings.get(src_ip) or ('auto:' + mac if ('auto:' + mac) in device_names else '')
+                if not dev_id:
+                    continue
+                name = device_names.get(dev_id, src_ip or mac)
+                band = info.get('band') or ''
+                rssi = info.get('rssi') or ''
+                link_desc = f'{band} ({rssi} dBm)' if (band and rssi and band != '有线') else band
+                detail = ' · '.join(p for p in ['设备上线', link_desc, src_ip] if p)
+                state = self._presence.get(dev_id)
+                if not self._router_presence_ready:
+                    if not state or not state['online']:
+                        self._presence[dev_id] = {'online': True, 'since': at, 'last_seen': at, 'name': name, 'ip': src_ip}
+                    else:
+                        state['last_seen'] = max(state['last_seen'], at)
+                        state['name'] = name
+                    continue
+                if not state or not state['online']:
+                    self._presence[dev_id] = {'online': True, 'since': at, 'last_seen': at, 'name': name, 'ip': src_ip}
+                    events_to_write.append((at, 'presence', 'online', 'ok', dev_id, name, detail))
+                else:
+                    state['last_seen'] = max(state['last_seen'], at)
+                    state['name'] = name
+                    if src_ip:
+                        state['ip'] = src_ip
+            self._router_presence_ready = True
+            self._presence_ready = True
+            if events_to_write:
+                with self.db:
+                    self.db.executemany(
+                        'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
+                        events_to_write,
+                    )
+                    self._version += 1
 
     def record_timeline(self, grp, kind, tone, title, detail='', device='', ts=None):
         at = time.time() if ts is None else float(ts)

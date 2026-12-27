@@ -416,6 +416,18 @@ class AccountingTests(unittest.TestCase):
         # 设备过滤
         dev_only = s.timeline({'since': ['900'], 'until': ['1300'], 'device': [dev_id]})
         self.assertTrue(all(e['device'] == dev_id for e in dev_only['entries']))
+        # 双源物理在线表解析与保活
+        snap = (
+            'ZASH_DHCP_V1\n\nZASH_LEASES\n\nZASH_WAN\n1.2.3.4\nZASH_CLIENTS\n'
+            '{"24:4B:FE:D4:09:D8":{"5G":{"AA:BB:CC:DD:EE:01":{"ip":"192.168.50.72","rssi":"-45"}}}}\n'
+            'ZASH_END\n'
+        )
+        _, meta2 = parse_snapshot_with_meta(snap)
+        self.assertEqual(meta2['online_clients']['aa:bb:cc:dd:ee:01']['band'], '5G')
+        s.update_router_presence(meta2['online_clients'], now=1210)
+        s.update_router_presence(meta2['online_clients'], now=1240)
+        s.sample(payload(10, 20), now=1250)  # 虽无连接，但主路由物理在线表保活，不误报离线
+        self.assertTrue(s._presence[dev_id]['online'])
         s.close()
 
 

@@ -163,6 +163,7 @@ class HostDiscovery(threading.Thread):
                     self.store.record_timeline('system', 'dhcp_recovered', 'ok', '主路由 DHCP 同步恢复', f"已同步 {len(records)} 条记录")
                 if meta.get('wan_ip') and hasattr(self.store, 'update_wan_ip'):
                     self.store.update_wan_ip(meta['wan_ip'])
+                router_online_clients = meta.get('online_clients') or {}
             except Exception:
                 if self.stop.is_set():return
                 was_ok = False
@@ -172,6 +173,7 @@ class HostDiscovery(threading.Thread):
                     self.store.set_meta('router_dhcp_error_at',time.time())
                 if was_ok and hasattr(self.store, 'record_timeline'):
                     self.store.record_timeline('system', 'dhcp_error', 'warn', '主路由 DHCP 同步失败', '已保留上次同步的设备名称名单')
+                router_online_clients = None
             # 路由器 DHCP 的 MAC/IP 关系为名称权威来源；邻居表只补充同 MAC 的其他地址。
             links.update({r['ip']:r['mac'] for r in records})
             addresses=list(set(addresses)|{r['ip'] for r in records})
@@ -193,4 +195,6 @@ class HostDiscovery(threading.Thread):
                     found[address]=by_mac[mac];origins[address]=('主路由 DHCP' if mac in primary else next((origins[a] for a in found if links.get(a)==mac and a in origins),'mDNS'))+'（同 MAC）'
             published=[{'ip':a,'name':clean_name(n),'mac':links.get(a,''),'source':origins.get(a,'本地主机表')} for a,n in found.items() if a in addresses and clean_name(n)]
             self.store.discover_hosts(published,links)
+            if router and router_online_clients and hasattr(self.store, 'update_router_presence'):
+                self.store.update_router_presence(router_online_clients)
         publish()
