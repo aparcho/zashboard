@@ -434,6 +434,7 @@ export const connectionCardLines = useStorage<CONNECTIONS_TABLE_ACCESSOR_KEY[][]
   'config/connection-card-lines',
   DETAILED_CARD_STYLE,
 )
+export const connectionSearchHistory = useStorage<string[]>('cache/connection-search-history', [])
 
 const hostnameCardMigrated = useStorage('stats/hostname-card-migrated', false)
 if (!hostnameCardMigrated.value) {
