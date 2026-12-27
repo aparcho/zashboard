@@ -10,8 +10,8 @@ from http.server import ThreadingHTTPServer
 from service import Store, make_handler, Collector
 
 
-def connection(upload=100, download=200, id='a', source='192.168.50.10', node='HK-HKG', policy='YouTube'):
-    return dict(id=id, upload=upload, download=download, metadata={'sourceIP': source, 'destinationIP': '1.1.1.1', 'host': 'example.com'}, chains=[node, policy], rule='RuleSet', rulePayload='youtube')
+def connection(upload=100, download=200, id='a', source='192.168.50.10', node='HK-HKG', policy='YouTube', host='example.com'):
+    return dict(id=id, upload=upload, download=download, metadata={'sourceIP': source, 'destinationIP': '1.1.1.1', 'host': host}, chains=[node, policy], rule='RuleSet', rulePayload='youtube')
 
 
 def payload(up, down, *connections):
@@ -174,7 +174,7 @@ class AccountingTests(unittest.TestCase):
             s.db.execute('PRAGMA user_version=1')
             s.db.commit(); s.db.close()
             s = Store(path)
-            self.assertEqual(s.db.execute('PRAGMA user_version').fetchone()[0], 4)
+            self.assertEqual(s.db.execute('PRAGMA user_version').fetchone()[0], 5)
             self.assertEqual(s.db.execute('SELECT COUNT(*) FROM chain_totals').fetchone()[0], 0)
             s.sample(payload(20, 40, connection(20, 40)), now=102)
             self.assertEqual(s.db.execute('SELECT download FROM chain_totals WHERE name=?', ('YouTube',)).fetchone()[0], 20)
@@ -338,6 +338,52 @@ class AccountingTests(unittest.TestCase):
                 t.join()
             self.assertLessEqual(s._read_pool.qsize(), 4)
             s.close()
+
+    def test_app_categories_split_short_step_and_device_grouping(self):
+        s = Store(':memory:', max_targets_per_minute=2)
+        dev_id = s.save_device({'name': 'MacBook', 'ips': ['192.168.50.6', '2409:8a00::6']}, now=3659)
+        s.sample(payload(0, 0), now=3660)
+        s.sample(payload(100, 300,
+            connection(10, 100, id='c1', source='192.168.50.6', node='HKL-SS-v6', host='api.openai.com'),
+            connection(20, 80, id='c2', source='2409:8a00::6', node='DIRECT', host='upos.bilivideo.com'),
+            connection(30, 60, id='c3', source='192.168.50.6', node='HKL-SS-v6', host='r1.googlevideo.com'),
+            connection(40, 60, id='c4', source='192.168.50.99', node='DIRECT', host='github.com'),
+        ), now=3661)
+        # 高基数封顶：max_targets_per_minute=2，第 3、4 个目标归入 (其他长尾目标)，但不影响应用分类
+        hosts = {r['host'] for r in s.db.execute('SELECT DISTINCT host FROM buckets')}
+        self.assertIn('(其他长尾目标)', hosts)
+        self.assertLessEqual(len(hosts), 3)
+
+        # 短窗口 60s 步长 + 代理/直连拆分（短窗口查 buckets，被封顶的第 3/4 项在 buckets 中归入 other）
+        q_app = s.query({'dimension': ['app'], 'start': ['3600'], 'end': ['3720'], 'step': ['60']})
+        by_app = {r['key']: r for r in q_app['rows']}
+        self.assertEqual(by_app['ai']['download'], 100)
+        self.assertEqual(by_app['streaming']['download'], 80)
+        self.assertEqual(q_app['split']['proxy_download'], 160)
+        self.assertEqual(q_app['split']['direct_download'], 140)
+        self.assertEqual(q_app['step'], 60)
+        self.assertEqual(q_app['series'][0]['at'], 3660)
+
+        # 长窗口查 app_hourly：在封顶前已按原始域名精确归类，不受高基数封顶影响
+        q_app_hour = s.query({'dimension': ['app'], 'start': ['3600'], 'end': ['7200']})
+        by_app_h = {r['key']: r for r in q_app_hour['rows']}
+        self.assertEqual(by_app_h['streaming']['download'], 140)
+        self.assertEqual(by_app_h['dev']['download'], 60)
+
+        # 按应用分类下钻到设备维度（走 app_hourly）
+        q_drill = s.query({'dimension': ['device'], 'start': ['3600'], 'end': ['7200'], 'app_category': ['ai']})
+        self.assertEqual(len(q_drill['rows']), 1)
+        self.assertEqual(q_drill['rows'][0]['key'], dev_id)
+        self.assertEqual(q_drill['rows'][0]['download'], 100)
+
+        # 设备用量按物理设备合并双栈 IP
+        usage = s.device_usage('1970-01')
+        self.assertEqual(len(usage['rows']), 3)
+        self.assertEqual(len(usage['devices']), 2)
+        mac_dev = next(d for d in usage['devices'] if d['id'] == dev_id)
+        self.assertEqual(mac_dev['download'], 240)
+        self.assertEqual(len(mac_dev['ips']), 2)
+        s.close()
 
 
 

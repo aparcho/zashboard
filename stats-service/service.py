@@ -21,6 +21,8 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen, build_opener, ProxyHandler
 from uuid import uuid4
 
+from app_categories import APP_CATEGORIES, APP_CATEGORY_MAP, classify_host
+
 MONTH_ZONE = timezone(timedelta(hours=8))
 
 
@@ -44,8 +46,12 @@ IP_SUFFIX_TOKENS = frozenset(('V4', 'V6', 'IPV4', 'IPV6', 'PREFER', 'EXIT', 'IEP
 DIMENSIONS = {
     'device': 'device', 'source_ip': 'source_ip', 'policy': 'policy',
     'node': 'node', 'entry_vps': 'entry_vps', 'exit_vps': 'exit_vps',
-    'target_ip': 'target_ip', 'host': 'host', 'vps': 'node',
+    'target_ip': 'target_ip', 'host': 'host', 'vps': 'node', 'app': 'app_category',
 }
+DIRECT_NODE_NAMES = frozenset(('DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE'))
+DIRECT_NODE_SQL = "UPPER(node) IN ('DIRECT','REJECT','REJECT-DROP','PASS','COMPATIBLE')"
+OVERFLOW_HOST = '(其他长尾目标)'
+OVERFLOW_IP = '其他'
 
 
 def ip(value):
@@ -122,7 +128,7 @@ def _segment_vps(segment, canonical_map):
 
 
 class Store:
-    def __init__(self, path, retention_days=90, detail_retention_days=None):
+    def __init__(self, path, retention_days=90, detail_retention_days=None, max_targets_per_minute=256, app_domain_rules=None):
         self.path = str(path)
         self._is_memory = self.path == ':memory:' or self.path.startswith('file::memory:')
         self.lock = threading.RLock()
@@ -131,6 +137,13 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.retention = max(1, int(retention_days))
         self.detail_retention = max(1, min(self.retention, int(detail_retention_days))) if detail_retention_days else min(self.retention, 30)
+        self.max_targets_per_minute = max(0, int(max_targets_per_minute))
+        self.app_domain_rules = {str(k).strip().lower().rstrip('.'): str(v) for k, v in (app_domain_rules or {}).items()}
+        self._version = 0
+        self._query_cache = {}
+        self._query_cache_lock = threading.Lock()
+        self._target_cap_minute = -1
+        self._minute_targets = set()
         self.db.executescript('''
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
@@ -155,6 +168,10 @@ class Store:
           entry_vps TEXT NOT NULL, exit_vps TEXT NOT NULL,
           upload INTEGER NOT NULL, download INTEGER NOT NULL,
           PRIMARY KEY(hour,device,source_ip,policy,node,entry_vps,exit_vps));
+        CREATE TABLE IF NOT EXISTS app_hourly(hour INTEGER NOT NULL, device TEXT NOT NULL,
+          source_ip TEXT NOT NULL, policy TEXT NOT NULL, node TEXT NOT NULL, app_category TEXT NOT NULL,
+          upload INTEGER NOT NULL, download INTEGER NOT NULL, conns INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(hour,device,source_ip,policy,node,app_category));
         CREATE TABLE IF NOT EXISTS coverage(minute INTEGER PRIMARY KEY, upload INTEGER NOT NULL,
           download INTEGER NOT NULL, observed_upload INTEGER NOT NULL, observed_download INTEGER NOT NULL,
           samples INTEGER NOT NULL);
@@ -167,7 +184,7 @@ class Store:
           source_ip TEXT NOT NULL, upload INTEGER NOT NULL, download INTEGER NOT NULL,
           PRIMARY KEY(month,device,source_ip));
         CREATE TABLE IF NOT EXISTS device_origins(device TEXT PRIMARY KEY, origin TEXT NOT NULL);
-        PRAGMA user_version=4;
+        PRAGMA user_version=5;
         ''')
 
         with self.db:
@@ -185,6 +202,21 @@ class Store:
                     SELECT CAST(minute/3600 AS INTEGER)*3600,device,source_ip,policy,node,entry_vps,exit_vps,
                     SUM(upload),SUM(download) FROM buckets GROUP BY 1,2,3,4,5,6,7""")
                 self.set_meta('hourly_migrated', True)
+            if not self.meta('app_hourly_migrated'):
+                app_rows = {}
+                for r in self.db.execute("""SELECT CAST(minute/3600 AS INTEGER)*3600 AS hour,
+                    device,source_ip,policy,node,host,SUM(upload) AS up,SUM(download) AS down
+                    FROM buckets GROUP BY 1,2,3,4,5,6"""):
+                    cat = classify_host(r['host'], self.app_domain_rules)
+                    key = (r['hour'], r['device'], r['source_ip'], r['policy'], r['node'], cat)
+                    prev = app_rows.get(key)
+                    app_rows[key] = (prev[0] + r['up'], prev[1] + r['down']) if prev else (r['up'], r['down'])
+                if app_rows:
+                    self.db.executemany(
+                        'INSERT OR REPLACE INTO app_hourly VALUES (?,?,?,?,?,?,?,?,0)',
+                        [(*k, v[0], v[1]) for k, v in app_rows.items()],
+                    )
+                self.set_meta('app_hourly_migrated', True)
 
         # 内存快照与批量落盘缓冲；避免每秒全量删插 snapshots 表和频繁 fsync。
         self._snapshots = {
@@ -196,6 +228,7 @@ class Store:
         self._pending_source_monthly = {}
         self._pending_buckets = {}
         self._pending_hourly = {}
+        self._pending_app_hourly = {}
         self._pending_coverage = {}
         self._pending_events = []
         self._checkpoint = self.meta('checkpoint')
@@ -287,6 +320,14 @@ class Store:
                         [(*k, v[0], v[1]) for k, v in self._pending_hourly.items()],
                     )
                     self._pending_hourly.clear()
+                if self._pending_app_hourly:
+                    self.db.executemany(
+                        '''INSERT INTO app_hourly VALUES (?,?,?,?,?,?,?,?,?)
+                          ON CONFLICT DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download,
+                          conns=conns+excluded.conns''',
+                        [(*k, v[0], v[1], v[2]) for k, v in self._pending_app_hourly.items()],
+                    )
+                    self._pending_app_hourly.clear()
                 if self._pending_coverage:
                     self.db.executemany(
                         '''INSERT INTO coverage VALUES (?,?,?,?,?,?) ON CONFLICT(minute) DO UPDATE SET
@@ -312,10 +353,12 @@ class Store:
                     summary_cutoff = int((now - self.retention * 86400) // 3600) * 3600
                     self.db.execute('DELETE FROM buckets WHERE minute < ?', (detail_cutoff,))
                     self.db.execute('DELETE FROM buckets_hourly WHERE hour < ?', (summary_cutoff,))
+                    self.db.execute('DELETE FROM app_hourly WHERE hour < ?', (summary_cutoff,))
                     self.db.execute('DELETE FROM coverage WHERE minute < ?', (summary_cutoff,))
                     self.db.execute('DELETE FROM events WHERE at < ?', (summary_cutoff,))
                     self.set_meta('last_prune', now)
             self._dirty = False
+            self._version += 1
 
     def sample(self, payload, policies=None, now=None, interval=1, commit=True):
         now = time.time() if now is None else now
@@ -345,6 +388,9 @@ class Store:
             minute = int(now // 60) * 60
             hour = int(now // 3600) * 3600
             mkey = month_key(now)
+            if minute != self._target_cap_minute:
+                self._target_cap_minute = minute
+                self._minute_targets.clear()
             observed_up = observed_down = 0
             next_snapshots = {}
             for c in connections:
@@ -354,6 +400,7 @@ class Store:
                 cur_up, cur_down = c['upload'], c['download']
                 next_snapshots[cid] = (cur_up, cur_down)
                 old = self._snapshots.get(cid)
+                is_new_conn = old is None
                 up = down = 0
                 if not baseline:
                     up = max(0, cur_up - old[0]) if old else cur_up
@@ -379,20 +426,34 @@ class Store:
                     policy = (policies or {}).get((c.get('rule'), c.get('rulePayload')))
                     policy = policy or (str(chain[-1]) if chain else str(c.get('rule') or '未知策略'))
                     mapping = nodes.get(node)
-                    direct = node.upper() in ('DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE')
+                    direct = node.upper() in DIRECT_NODE_NAMES
                     entry = mapping[0] if mapping else ('不适用' if direct else UNKNOWN)
                     exit_ = mapping[1] if mapping else ('不适用' if direct else UNKNOWN)
                     dev_id = bindings.get(source, '')
+                    raw_dst = str(m.get('destinationIP') or '未知')[:128]
+                    raw_host = str(m.get('host') or '')[:512]
+                    app_cat = classify_host(raw_host or raw_dst, self.app_domain_rules)
+                    # 单分钟高基数目标封顶保护，防止 P2P/扫描撑爆 buckets 明细表。
+                    target_pair = (raw_dst, raw_host)
+                    if self.max_targets_per_minute > 0:
+                        if target_pair not in self._minute_targets:
+                            if len(self._minute_targets) >= self.max_targets_per_minute:
+                                raw_dst, raw_host = OVERFLOW_IP, OVERFLOW_HOST
+                            else:
+                                self._minute_targets.add(target_pair)
                     sm_key = (mkey, dev_id, source)
                     prev_sm = self._pending_source_monthly.get(sm_key)
                     self._pending_source_monthly[sm_key] = (prev_sm[0] + up, prev_sm[1] + down) if prev_sm else (up, down)
-                    b_key = (minute, dev_id, source, policy, node, entry, exit_,
-                             str(m.get('destinationIP') or '未知')[:128], str(m.get('host') or '')[:512])
+                    b_key = (minute, dev_id, source, policy, node, entry, exit_, raw_dst, raw_host)
                     prev_b = self._pending_buckets.get(b_key)
                     self._pending_buckets[b_key] = (prev_b[0] + up, prev_b[1] + down) if prev_b else (up, down)
                     h_key = (hour, dev_id, source, policy, node, entry, exit_)
                     prev_h = self._pending_hourly.get(h_key)
                     self._pending_hourly[h_key] = (prev_h[0] + up, prev_h[1] + down) if prev_h else (up, down)
+                    ah_key = (hour, dev_id, source, policy, node, app_cat)
+                    conn_inc = 1 if is_new_conn else 0
+                    prev_ah = self._pending_app_hourly.get(ah_key)
+                    self._pending_app_hourly[ah_key] = (prev_ah[0] + up, prev_ah[1] + down, prev_ah[2] + conn_inc) if prev_ah else (up, down, conn_inc)
             self._snapshots = next_snapshots
             # Global deltas and attributed deltas are independent: never manufacture per-device traffic.
             total_up = 0 if baseline else payload['uploadTotal'] - previous['uploadTotal']
@@ -474,6 +535,7 @@ class Store:
                 self.db.execute('UPDATE bindings SET until=? WHERE ip=? AND until IS NULL', (now, address))
             for address in set(addresses) - current:
                 self.db.execute('INSERT INTO bindings VALUES (?,?,?,NULL)', (address, device_id, now))
+            self._version += 1
         return device_id
 
     def discover_hosts(self, records, links, now=None):
@@ -534,9 +596,9 @@ class Store:
         month = month or month_key()
         month_start(month)
         with self.read_conn() as db:
-            active_names = {
-                r['ip']: r['name']
-                for r in db.execute('SELECT b.ip,d.name FROM bindings b JOIN devices d ON d.id=b.device WHERE b.until IS NULL')
+            active_bindings = {
+                r['ip']: (r['device'], r['name'])
+                for r in db.execute('SELECT b.ip,b.device,d.name FROM bindings b JOIN devices d ON d.id=b.device WHERE b.until IS NULL')
             }
             merged = {}
             for r in db.execute('SELECT source_ip,SUM(upload) AS upload,SUM(download) AS download FROM source_monthly WHERE month=? GROUP BY source_ip', (month,)):
@@ -546,11 +608,28 @@ class Store:
                     cur = merged.get(src)
                     merged[src] = [cur[0] + up, cur[1] + down] if cur else [up, down]
             rows = [
-                {'source_ip': src, 'name': active_names.get(src, ''), 'upload': vals[0], 'download': vals[1]}
+                {'source_ip': src, 'name': active_bindings[src][1] if src in active_bindings else '', 'upload': vals[0], 'download': vals[1]}
                 for src, vals in sorted(merged.items(), key=lambda kv: (-(kv[1][0] + kv[1][1]), kv[0]))
             ]
+            # 按物理设备（同一绑定 device_id / MAC）归并双栈与轮换 IPv6 临时地址。
+            grouped_devices = {}
+            for row in rows:
+                src = row['source_ip']
+                bound = active_bindings.get(src)
+                dev_key = bound[0] if bound else ('unbound:' + src)
+                dev_name = bound[1] if bound else ''
+                entry = grouped_devices.setdefault(dev_key, {
+                    'id': dev_key, 'name': dev_name, 'upload': 0, 'download': 0, 'ips': [],
+                })
+                entry['upload'] += row['upload']
+                entry['download'] += row['download']
+                entry['ips'].append({'source_ip': src, 'upload': row['upload'], 'download': row['download']})
+            devices = sorted(
+                grouped_devices.values(),
+                key=lambda d: (-(d['upload'] + d['download']), d['name'] or d['id']),
+            )
             months = sorted({r[0] for r in db.execute('SELECT DISTINCT month FROM source_monthly')} | {m for m, _, _ in list(self._pending_source_monthly.keys())}, reverse=True)
-            return dict(month=month, rows=rows, months=months)
+            return dict(month=month, rows=rows, devices=devices, months=months)
 
     def save_node(self, data):
         node = text(data.get('node', ''))
@@ -559,6 +638,7 @@ class Store:
         with self.lock, self.db:
             self.db.execute('INSERT OR REPLACE INTO nodes VALUES (?,?,?)', (
                 node, text(data.get('entry_vps', '')) or UNKNOWN, text(data.get('exit_vps', '')) or UNKNOWN))
+            self._version += 1
 
     def configure_vps(self, paths, rules=None, auto_parse=True):
         if not isinstance(paths, dict):
@@ -586,6 +666,7 @@ class Store:
             self.set_meta('vps_paths', checked)
             self.set_meta('vps_rules', checked_rules)
             self.set_meta('vps_auto_parse', bool(auto_parse))
+            self._version += 1
 
     def query(self, params):
         dimension = params.get('dimension', ['device'])[0]
@@ -596,29 +677,51 @@ class Store:
         end = int(params.get('end', [int(now) + 60])[0])
         if start < 0 or end <= start or end - start > 366 * 86400:
             raise ValueError('时间范围必须为 1 秒至 366 天')
+        step_raw = params.get('step', [''])[0].strip()
+        step = int(step_raw) if step_raw else 3600
+        if step not in (60, 180, 300, 900, 3600):
+            raise ValueError('趋势步长无效')
         # Bucket boundaries are returned so clients do not imply sub-minute precision.
         start = start // 60 * 60
         end = (end + 59) // 60 * 60
         vps_filter = params.get('vps', [''])[0].strip()
+        app_filter = params.get('app_category', [''])[0].strip()
+        if app_filter and app_filter not in APP_CATEGORY_MAP:
+            raise ValueError('应用分类无效')
+        if self._dirty:
+            self.flush()
+
+        filter_vals = tuple((k, params.get(k, [''])[0]) for k in ('device', 'source_ip', 'policy', 'node', 'entry_vps', 'exit_vps'))
+        cache_key = (dimension, start, end, step, vps_filter, app_filter, filter_vals)
+        cur_ver = self._version
+        with self._query_cache_lock:
+            cached = self._query_cache.get(cache_key)
+            if cached and cached[0] == cur_ver:
+                return cached[1]
+
         use_hourly = (
-            dimension not in ('host', 'target_ip')
+            step >= 3600
+            and dimension not in ('host', 'target_ip')
             and (end - start >= 3600)
             and (start % 3600 == 0)
         )
-        table = 'buckets_hourly' if use_hourly else 'buckets'
+        use_app_hourly = use_hourly and (dimension == 'app' or (bool(app_filter) and not params.get('entry_vps', [''])[0] and not params.get('exit_vps', [''])[0] and not vps_filter))
+        table = 'app_hourly' if use_app_hourly else ('buckets_hourly' if use_hourly else 'buckets')
         time_col = 'hour' if use_hourly else 'minute'
         q_end = ((end + 3599) // 3600) * 3600 if use_hourly else end
         where = [f'{time_col}>=?', f'{time_col}<?']
         args = [start, q_end]
-        for key in ('device', 'source_ip', 'policy', 'node', 'entry_vps', 'exit_vps'):
-            value = params.get(key, [''])[0]
+        for key, value in filter_vals:
             if value:
+                if use_app_hourly and key in ('entry_vps', 'exit_vps'):
+                    continue
                 where.append(f'{key}=?')
                 args.append(value)
+        if use_app_hourly and app_filter:
+            where.append('app_category=?')
+            args.append(app_filter)
         condition = ' AND '.join(where)
         column = DIMENSIONS[dimension]
-        if self._dirty:
-            self.flush()
         with self.read_conn() as db:
             names = {r['id']: r['name'] for r in db.execute('SELECT * FROM devices')}
             paths = self.meta('vps_paths', {}, conn=db)
@@ -630,9 +733,30 @@ class Store:
                     known_vps.setdefault(v.upper(), v)
             unmapped_nodes = []
 
+            if app_filter and not use_app_hourly:
+                # 在 buckets 上按应用分类下钻（如查看 AI / LLM 分类下的 Top 域名）
+                cand_hosts = [
+                    r[0] for r in db.execute(f'SELECT DISTINCT host FROM {table} WHERE {condition}', args)
+                    if classify_host(r[0], self.app_domain_rules) == app_filter
+                ]
+                if not cand_hosts:
+                    coverage = dict(db.execute('''SELECT COALESCE(SUM(upload),0) upload,COALESCE(SUM(download),0) download,
+                      COALESCE(SUM(observed_upload),0) observed_upload,COALESCE(SUM(observed_download),0) observed_download,
+                      COALESCE(SUM(samples),0) samples FROM coverage WHERE minute>=? AND minute<?''', (start, end)).fetchone())
+                    events = [dict(r) for r in db.execute('SELECT kind,COUNT(*) count FROM events WHERE at>=? AND at<? GROUP BY kind', (start, end))]
+                    return dict(rows=[], total={'upload': 0, 'download': 0},
+                                split={'proxy_upload': 0, 'proxy_download': 0, 'direct_upload': 0, 'direct_download': 0},
+                                series=[], split_series=[], coverage=coverage, events=events,
+                                start=start, end=end, step=step, truncated=False)
+                placeholders = ','.join('?' for _ in cand_hosts)
+                where.append(f'host IN ({placeholders})')
+                args.extend(cand_hosts)
+                condition = ' AND '.join(where)
+
             if vps_filter:
                 # 若按 vps 过滤，则先在已解析路径上筛出匹配的节点集合
-                cand_rows = db.execute(f'SELECT DISTINCT node,entry_vps,exit_vps FROM {table} WHERE {condition}', args)
+                cand_sql = f'SELECT DISTINCT node,entry_vps,exit_vps FROM {table} WHERE {condition}' if table != 'app_hourly' else f"SELECT DISTINCT node,'' AS entry_vps,'' AS exit_vps FROM {table} WHERE {condition}"
+                cand_rows = db.execute(cand_sql, args)
                 matched_nodes = []
                 for item in cand_rows:
                     nd = item['node']
@@ -648,14 +772,53 @@ class Store:
                       COALESCE(SUM(observed_upload),0) observed_upload,COALESCE(SUM(observed_download),0) observed_download,
                       COALESCE(SUM(samples),0) samples FROM coverage WHERE minute>=? AND minute<?''', (start, end)).fetchone())
                     events = [dict(r) for r in db.execute('SELECT kind,COUNT(*) count FROM events WHERE at>=? AND at<? GROUP BY kind', (start, end))]
-                    return dict(rows=[], total={'upload': 0, 'download': 0}, series=[], coverage=coverage, events=events,
-                                start=start, end=end, truncated=False, unmapped_nodes=[])
+                    return dict(rows=[], total={'upload': 0, 'download': 0},
+                                split={'proxy_upload': 0, 'proxy_download': 0, 'direct_upload': 0, 'direct_download': 0},
+                                series=[], split_series=[], coverage=coverage, events=events,
+                                start=start, end=end, step=step, truncated=False, unmapped_nodes=[])
                 placeholders = ','.join('?' for _ in matched_nodes)
                 where.append(f'node IN ({placeholders})')
                 args.extend(matched_nodes)
                 condition = ' AND '.join(where)
 
-            if dimension == 'vps':
+            if dimension == 'app':
+                grouped = {}
+                if table == 'app_hourly':
+                    raw = db.execute(f"""SELECT app_category,
+                      SUM(upload) AS upload, SUM(download) AS download,
+                      SUM(CASE WHEN {DIRECT_NODE_SQL} THEN upload+download ELSE 0 END) AS direct_bytes,
+                      SUM(CASE WHEN {DIRECT_NODE_SQL} THEN 0 ELSE upload+download END) AS proxy_bytes,
+                      SUM(conns) AS conns
+                      FROM app_hourly WHERE {condition} GROUP BY app_category""", args)
+                    for item in raw:
+                        cat_id = item['app_category']
+                        meta = APP_CATEGORY_MAP.get(cat_id, APP_CATEGORY_MAP['other'])
+                        grouped[cat_id] = dict(
+                            key=cat_id, label=meta['label'], color=meta['color'],
+                            upload=item['upload'], download=item['download'],
+                            proxy_bytes=item['proxy_bytes'], direct_bytes=item['direct_bytes'],
+                            conns=item['conns'],
+                        )
+                else:
+                    raw = db.execute(f"""SELECT host, target_ip, node,
+                      SUM(upload) AS upload, SUM(download) AS download
+                      FROM buckets WHERE {condition} GROUP BY host, target_ip, node""", args)
+                    for item in raw:
+                        cat_id = classify_host(item['host'] or item['target_ip'], self.app_domain_rules)
+                        meta = APP_CATEGORY_MAP.get(cat_id, APP_CATEGORY_MAP['other'])
+                        row = grouped.setdefault(cat_id, dict(
+                            key=cat_id, label=meta['label'], color=meta['color'],
+                            upload=0, download=0, proxy_bytes=0, direct_bytes=0, conns=0,
+                        ))
+                        total_b = item['upload'] + item['download']
+                        row['upload'] += item['upload']
+                        row['download'] += item['download']
+                        if item['node'].upper() in DIRECT_NODE_NAMES:
+                            row['direct_bytes'] += total_b
+                        else:
+                            row['proxy_bytes'] += total_b
+                rows = sorted(grouped.values(), key=lambda r: r['upload'] + r['download'], reverse=True)
+            elif dimension == 'vps':
                 # 按明确配置与规则解析完整路径展开；一条路径内同一 VPS 只计一次。
                 grouped = {}
                 unmapped_set = set()
@@ -680,7 +843,10 @@ class Store:
                 # 没有历史设备 ID 的记录按当时的来源 IP 独立汇总，不回写归属。
                 rows = [dict(r) for r in db.execute(f"""SELECT device AS key,
                   CASE WHEN device='' THEN source_ip ELSE '' END AS source_ip,
-                  SUM(upload) AS upload,SUM(download) AS download FROM {table} WHERE {condition}
+                  SUM(upload) AS upload,SUM(download) AS download,
+                  SUM(CASE WHEN {DIRECT_NODE_SQL} THEN 0 ELSE upload+download END) AS proxy_bytes,
+                  SUM(CASE WHEN {DIRECT_NODE_SQL} THEN upload+download ELSE 0 END) AS direct_bytes
+                  FROM {table} WHERE {condition}
                   GROUP BY device,CASE WHEN device='' THEN source_ip ELSE '' END
                   ORDER BY SUM(upload+download) DESC LIMIT 500""", args)]
                 current_names = {r['ip']: r['name'] for r in db.execute(
@@ -695,25 +861,55 @@ class Store:
                         row['current_name'] = current_names.get(source, '')
             else:
                 rows = [dict(r) for r in db.execute(f"""SELECT {column} AS key,
-                  SUM(upload) AS upload,SUM(download) AS download FROM {table} WHERE {condition}
+                  SUM(upload) AS upload,SUM(download) AS download,
+                  SUM(CASE WHEN {DIRECT_NODE_SQL} THEN 0 ELSE upload+download END) AS proxy_bytes,
+                  SUM(CASE WHEN {DIRECT_NODE_SQL} THEN upload+download ELSE 0 END) AS direct_bytes
+                  FROM {table} WHERE {condition}
                   GROUP BY {column} ORDER BY SUM(upload+download) DESC LIMIT 500""", args)]
                 for row in rows:
                     row['label'] = row['key'] or '未知'
-            total = dict(db.execute(f'SELECT COALESCE(SUM(upload),0) upload,COALESCE(SUM(download),0) download FROM {table} WHERE {condition}', args).fetchone())
-            if use_hourly:
-                series = [dict(r) for r in db.execute(f'''SELECT hour AS at,
-                  SUM(upload) upload,SUM(download) download FROM {table} WHERE {condition} GROUP BY hour ORDER BY hour''', args)]
-            else:
-                series = [dict(r) for r in db.execute(f'''SELECT CAST(minute/3600 AS INTEGER)*3600 AS at,
-                  SUM(upload) upload,SUM(download) download FROM {table} WHERE {condition} GROUP BY at ORDER BY at''', args)]
+
+            tot_row = db.execute(f'''SELECT
+              COALESCE(SUM(upload),0) upload, COALESCE(SUM(download),0) download,
+              COALESCE(SUM(CASE WHEN {DIRECT_NODE_SQL} THEN 0 ELSE upload END),0) proxy_upload,
+              COALESCE(SUM(CASE WHEN {DIRECT_NODE_SQL} THEN 0 ELSE download END),0) proxy_download,
+              COALESCE(SUM(CASE WHEN {DIRECT_NODE_SQL} THEN upload ELSE 0 END),0) direct_upload,
+              COALESCE(SUM(CASE WHEN {DIRECT_NODE_SQL} THEN download ELSE 0 END),0) direct_download
+              FROM {table} WHERE {condition}''', args).fetchone()
+            total = {'upload': tot_row['upload'], 'download': tot_row['download']}
+            split = {
+                'proxy_upload': tot_row['proxy_upload'], 'proxy_download': tot_row['proxy_download'],
+                'direct_upload': tot_row['direct_upload'], 'direct_download': tot_row['direct_download'],
+            }
+            bucket_expr = 'hour' if use_hourly else f'CAST(minute/{step} AS INTEGER)*{step}'
+            raw_series = db.execute(f'''SELECT {bucket_expr} AS at,
+              SUM(upload) upload, SUM(download) download,
+              SUM(CASE WHEN {DIRECT_NODE_SQL} THEN 0 ELSE upload END) proxy_upload,
+              SUM(CASE WHEN {DIRECT_NODE_SQL} THEN 0 ELSE download END) proxy_download,
+              SUM(CASE WHEN {DIRECT_NODE_SQL} THEN upload ELSE 0 END) direct_upload,
+              SUM(CASE WHEN {DIRECT_NODE_SQL} THEN download ELSE 0 END) direct_download
+              FROM {table} WHERE {condition} GROUP BY at ORDER BY at''', args).fetchall()
+            series = [{'at': r['at'], 'upload': r['upload'], 'download': r['download']} for r in raw_series]
+            split_series = [{
+                'at': r['at'],
+                'proxy_upload': r['proxy_upload'], 'proxy_download': r['proxy_download'],
+                'direct_upload': r['direct_upload'], 'direct_download': r['direct_download'],
+            } for r in raw_series]
             coverage = dict(db.execute('''SELECT COALESCE(SUM(upload),0) upload,COALESCE(SUM(download),0) download,
               COALESCE(SUM(observed_upload),0) observed_upload,COALESCE(SUM(observed_download),0) observed_download,
               COALESCE(SUM(samples),0) samples FROM coverage WHERE minute>=? AND minute<?''', (start, end)).fetchone())
             events = [dict(r) for r in db.execute('SELECT kind,COUNT(*) count FROM events WHERE at>=? AND at<? GROUP BY kind', (start, end))]
-            result = dict(rows=rows, total=total, series=series, coverage=coverage, events=events,
-                          start=start, end=end, truncated=len(rows) == 500)
+            result = dict(
+                rows=rows, total=total, split=split, series=series, split_series=split_series,
+                coverage=coverage, events=events, start=start, end=end, step=step,
+                truncated=len(rows) == 500,
+            )
             if unmapped_nodes:
                 result['unmapped_nodes'] = unmapped_nodes
+            with self._query_cache_lock:
+                if len(self._query_cache) >= 16:
+                    self._query_cache.clear()
+                self._query_cache[cache_key] = (cur_ver, result)
             return result
 
 
@@ -939,6 +1135,8 @@ def main():
         str(db_path),
         max(1, int(config.get('retention_days', 90))),
         config.get('detail_retention_days'),
+        max_targets_per_minute=config.get('max_targets_per_minute', 256),
+        app_domain_rules=config.get('app_domain_rules'),
     )
     store.configure_vps(
         config.get('vps_paths', {}),

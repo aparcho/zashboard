@@ -24,9 +24,26 @@ export type StatsSummary = {
     download: number
     source_ip?: string
     current_name?: string
+    color?: string
+    proxy_bytes?: number
+    direct_bytes?: number
+    conns?: number
   }[]
   total: { upload: number; download: number }
+  split?: {
+    proxy_upload: number
+    proxy_download: number
+    direct_upload: number
+    direct_download: number
+  }
   series: { at: number; upload: number; download: number }[]
+  split_series?: {
+    at: number
+    proxy_upload: number
+    proxy_download: number
+    direct_upload: number
+    direct_download: number
+  }[]
   coverage: {
     upload: number
     download: number
@@ -37,6 +54,7 @@ export type StatsSummary = {
   events: { kind: string; count: number }[]
   start: number
   end: number
+  step?: number
   truncated: boolean
   unmapped_nodes?: string[]
 }

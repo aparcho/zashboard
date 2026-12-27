@@ -118,6 +118,9 @@
                 class="select w-full"
                 @change="reload"
               >
+                <option value="15m">最近 15 分钟</option>
+                <option value="1h">最近 1 小时</option>
+                <option value="6h">最近 6 小时</option>
                 <option value="today">今日</option>
                 <option value="yesterday">昨日</option>
                 <option value="week">最近七天</option>
@@ -158,6 +161,23 @@
               </select>
             </label>
             <label class="flex flex-col gap-1 text-sm"
+              >应用分类
+              <select
+                v-model="appFilter"
+                class="select w-full"
+                @change="reload"
+              >
+                <option value="">全部分类</option>
+                <option
+                  v-for="c in appCategories"
+                  :key="c.id"
+                  :value="c.id"
+                >
+                  {{ c.label }}
+                </option>
+              </select>
+            </label>
+            <label class="flex flex-col gap-1 text-sm"
               >分流策略（完整名称）
               <input
                 v-model="policyFilter"
@@ -192,6 +212,24 @@
               </button>
             </div>
           </form>
+
+          <div
+            v-if="activeFilterChips.length"
+            class="flex flex-wrap items-center gap-2 text-xs"
+          >
+            <span class="opacity-60">当前筛选：</span>
+            <button
+              v-for="chip in activeFilterChips"
+              :key="chip.key"
+              type="button"
+              class="badge badge-outline hover:badge-error cursor-pointer gap-1 px-2.5 py-2.5"
+              @click="chip.clear()"
+            >
+              <span>{{ chip.label }}</span>
+              <span aria-hidden="true">×</span>
+            </button>
+          </div>
+
           <template v-if="summary">
             <div class="grid gap-3 sm:grid-cols-3">
               <div
@@ -201,12 +239,44 @@
               >
                 <div class="text-sm opacity-60">{{ card.label }}</div>
                 <div class="mt-2 text-2xl font-semibold tabular-nums">{{ bytes(card.value) }}</div>
+                <div
+                  v-if="card.sub"
+                  class="mt-1 text-xs tabular-nums opacity-60"
+                >
+                  {{ card.sub }}
+                </div>
+              </div>
+            </div>
+            <div
+              v-if="splitSummary.total > 0"
+              class="base-container flex flex-col gap-2 px-4 py-3 text-xs"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="flex items-center gap-2">
+                  <span class="bg-primary/80 inline-block h-2.5 w-2.5 rounded-sm" />
+                  <span>代理 {{ bytes(splitSummary.proxy) }} ({{ splitSummary.proxyPct }}%)</span>
+                </span>
+                <span class="flex items-center gap-2">
+                  <span class="bg-base-content/25 inline-block h-2.5 w-2.5 rounded-sm" />
+                  <span>直连 {{ bytes(splitSummary.direct) }} ({{ splitSummary.directPct }}%)</span>
+                </span>
+              </div>
+              <div class="bg-base-content/20 flex h-2 w-full overflow-hidden rounded-full">
+                <div
+                  class="bg-primary/80 h-full transition-all"
+                  :style="{ width: `${splitSummary.proxyPct}%` }"
+                />
               </div>
             </div>
             <div class="base-container p-4">
-              <h2 class="font-medium">
-                流量趋势 <span class="text-xs font-normal opacity-60">每小时汇总 · 可横向滚动</span>
-              </h2>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="font-medium">
+                  流量趋势
+                  <span class="text-xs font-normal opacity-60"
+                    >{{ stepLabel }} · 代理/直连堆叠 · 可横向滚动</span
+                  >
+                </h2>
+              </div>
               <p
                 v-if="!filledSeries.length"
                 class="py-8 text-center text-sm opacity-60"
@@ -225,37 +295,54 @@
                     v-for="point in filledSeries"
                     :key="point.at"
                     class="flex h-full w-16 shrink-0 flex-col justify-end gap-1"
-                    :title="`${date(point.at)} 上传 ${bytes(point.upload)}，下载 ${bytes(point.download)}`"
+                    :title="pointTooltip(point)"
                   >
+                    <div
+                      v-if="point.total > 0"
+                      class="flex flex-col justify-end overflow-hidden rounded-t"
+                      :style="{ height: `${Math.max(2, (point.total / seriesMax) * 110)}px` }"
+                    >
+                      <span
+                        v-if="point.direct > 0"
+                        class="bg-base-content/25 block w-full"
+                        :style="{ height: `${(point.direct / point.total) * 100}%` }"
+                      />
+                      <span
+                        v-if="point.proxy > 0"
+                        class="bg-primary/80 block w-full"
+                        :style="{ height: `${(point.proxy / point.total) * 100}%` }"
+                      />
+                    </div>
                     <span
-                      class="rounded-t"
-                      :class="
-                        point.upload + point.download > 0
-                          ? 'bg-primary/70 min-h-0.5'
-                          : 'bg-base-300/60 h-0.5'
-                      "
-                      :style="
-                        point.upload + point.download > 0
-                          ? { height: `${((point.upload + point.download) / seriesMax) * 110}px` }
-                          : undefined
-                      "
+                      v-else
+                      class="bg-base-300/60 h-0.5 rounded-t"
                     />
-                    <span class="text-center text-[10px] opacity-60">{{ hour(point.at) }}</span>
+                    <span class="text-center text-[10px] opacity-60">{{
+                      slotLabel(point.at)
+                    }}</span>
                   </div>
                 </div>
               </div>
             </div>
             <div class="base-container overflow-x-auto p-4">
-              <h2
-                class="mb-3 font-medium"
-                :title="
-                  dimension === 'vps'
-                    ? '中转与落地各计一次，同一 VPS 的协议合并；各行流量有重叠，占比以连接总量为基准，不能相加。'
-                    : undefined
-                "
-              >
-                {{ dimensions.find((d) => d.key === dimension)?.label }}排行
-              </h2>
+              <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <h2
+                  class="font-medium"
+                  :title="
+                    dimension === 'vps'
+                      ? '中转与落地各计一次，同一 VPS 的协议合并；各行流量有重叠，占比以连接总量为基准，不能相加。'
+                      : undefined
+                  "
+                >
+                  {{ dimensions.find((d) => d.key === dimension)?.label }}排行
+                </h2>
+                <span
+                  v-if="canDrillDown"
+                  class="text-xs opacity-50"
+                >
+                  点击任意行可下钻筛选
+                </span>
+              </div>
               <table class="table w-full">
                 <thead>
                   <tr>
@@ -271,10 +358,19 @@
                     v-for="row in summary.rows"
                     :key="row.key"
                     class="hover:bg-base-200"
+                    :class="canDrillDown ? 'cursor-pointer' : ''"
+                    @click="drillDown(row)"
                   >
                     <td class="max-w-64 break-all whitespace-normal">
-                      {{ row.label
-                      }}<span
+                      <span class="inline-flex items-center gap-2">
+                        <span
+                          v-if="row.color"
+                          class="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
+                          :style="{ backgroundColor: row.color }"
+                        />
+                        <span>{{ row.label }}</span>
+                      </span>
+                      <span
                         v-if="dimension === 'source_ip' && getStatsDeviceLabel(row.key)"
                         class="mt-1 block text-xs opacity-60"
                         >{{ getStatsDeviceLabel(row.key) }}</span
@@ -284,6 +380,16 @@
                         class="mt-1 block text-xs opacity-60"
                         >当前：{{ row.current_name }}</span
                       >
+                      <span
+                        v-if="
+                          dimension === 'app' &&
+                          row.proxy_bytes !== undefined &&
+                          row.upload + row.download > 0
+                        "
+                        class="mt-1 block text-xs tabular-nums opacity-50"
+                      >
+                        代理 {{ percent(row.proxy_bytes, row.upload + row.download) }}
+                      </span>
                     </td>
                     <td class="whitespace-nowrap tabular-nums">{{ bytes(row.upload) }}</td>
                     <td class="whitespace-nowrap tabular-nums">{{ bytes(row.download) }}</td>
@@ -459,6 +565,7 @@ const tabs = [
 const tab = ref('stats')
 const dimensions = [
   { key: 'device', label: '设备' },
+  { key: 'app', label: '应用分类' },
   { key: 'policy', label: '分流策略' },
   { key: 'node', label: '代理节点' },
   { key: 'vps', label: 'VPS' },
@@ -466,15 +573,30 @@ const dimensions = [
   { key: 'host', label: '目标域名' },
   { key: 'target_ip', label: '目标 IP' },
 ]
+const appCategories = [
+  { id: 'ai', label: 'AI / LLM' },
+  { id: 'streaming', label: '视频与流媒体' },
+  { id: 'dev', label: '开发与代码' },
+  { id: 'apple', label: 'Apple / iCloud' },
+  { id: 'social', label: '社交与通讯' },
+  { id: 'cloud', label: '云服务与办公' },
+  { id: 'smart', label: '智能家居 / IoT' },
+  { id: 'gaming', label: '游戏与下载' },
+  { id: 'homelab', label: '自建与内网' },
+  { id: 'other', label: '其他流量' },
+]
 const dimension = ref('device')
 const period = ref('today')
 const deviceFilter = ref('')
+const appFilter = ref('')
 const policyFilter = ref('')
+const nodeFilter = ref('')
 const ipFilter = ref('')
 const vpsFilter = ref('')
 const deviceId = ref('')
 const deviceName = ref('')
 const deviceIPs = ref('')
+
 const deviceOptions = computed(() => {
   const counts = new Map<string, number>()
   for (const d of devices.value) counts.set(d.name, (counts.get(d.name) ?? 0) + 1)
@@ -483,47 +605,229 @@ const deviceOptions = computed(() => {
     label: (counts.get(d.name) ?? 0) > 1 && d.ips.length ? `${d.name} (${d.ips[0]})` : d.name,
   }))
 })
-const totalCards = computed(() => [
-  { label: '已归属上传', value: summary.value?.total.upload ?? 0 },
-  { label: '已归属下载', value: summary.value?.total.download ?? 0 },
-  {
-    label: '已归属合计',
-    value: (summary.value?.total.upload ?? 0) + (summary.value?.total.download ?? 0),
-  },
-])
-const filledSeries = computed(() => {
+
+const activeFilterChips = computed(() => {
+  const chips: { key: string; label: string; clear: () => void }[] = []
+  if (deviceFilter.value) {
+    const dev = devices.value.find((d) => d.id === deviceFilter.value)
+    chips.push({
+      key: 'device',
+      label: `设备：${dev?.name ?? deviceFilter.value}`,
+      clear: () => {
+        deviceFilter.value = ''
+        void reload()
+      },
+    })
+  }
+  if (appFilter.value) {
+    const cat = appCategories.find((c) => c.id === appFilter.value)
+    chips.push({
+      key: 'app',
+      label: `应用：${cat?.label ?? appFilter.value}`,
+      clear: () => {
+        appFilter.value = ''
+        void reload()
+      },
+    })
+  }
+  if (policyFilter.value.trim()) {
+    chips.push({
+      key: 'policy',
+      label: `策略：${policyFilter.value.trim()}`,
+      clear: () => {
+        policyFilter.value = ''
+        void reload()
+      },
+    })
+  }
+  if (nodeFilter.value.trim()) {
+    chips.push({
+      key: 'node',
+      label: `节点：${nodeFilter.value.trim()}`,
+      clear: () => {
+        nodeFilter.value = ''
+        void reload()
+      },
+    })
+  }
+  if (ipFilter.value.trim()) {
+    chips.push({
+      key: 'ip',
+      label: `来源 IP：${ipFilter.value.trim()}`,
+      clear: () => {
+        ipFilter.value = ''
+        void reload()
+      },
+    })
+  }
+  if (vpsFilter.value.trim()) {
+    chips.push({
+      key: 'vps',
+      label: `VPS：${vpsFilter.value.trim()}`,
+      clear: () => {
+        vpsFilter.value = ''
+        void reload()
+      },
+    })
+  }
+  return chips
+})
+
+const splitSummary = computed(() => {
+  const s = summary.value?.split
+  const proxy = (s?.proxy_upload ?? 0) + (s?.proxy_download ?? 0)
+  const direct = (s?.direct_upload ?? 0) + (s?.direct_download ?? 0)
+  const total = proxy + direct
+  const proxyPct = total ? Number(((proxy / total) * 100).toFixed(1)) : 0
+  const directPct = total ? Number((100 - proxyPct).toFixed(1)) : 0
+  return { proxy, direct, total, proxyPct, directPct }
+})
+
+const totalCards = computed(() => {
+  const up = summary.value?.total.upload ?? 0
+  const down = summary.value?.total.download ?? 0
+  const s = summary.value?.split
+  return [
+    {
+      label: '已归属上传',
+      value: up,
+      sub: s ? `代理 ${bytes(s.proxy_upload)} · 直连 ${bytes(s.direct_upload)}` : '',
+    },
+    {
+      label: '已归属下载',
+      value: down,
+      sub: s ? `代理 ${bytes(s.proxy_download)} · 直连 ${bytes(s.direct_download)}` : '',
+    },
+    {
+      label: '已归属合计',
+      value: up + down,
+      sub: splitSummary.value.total ? `代理占比 ${splitSummary.value.proxyPct}%` : '',
+    },
+  ]
+})
+
+const currentStep = computed(() => summary.value?.step ?? 3600)
+const stepLabel = computed(() => {
+  const s = currentStep.value
+  if (s === 60) return '每分钟汇总'
+  if (s < 3600) return `每 ${Math.round(s / 60)} 分钟汇总`
+  return '每小时汇总'
+})
+
+type SeriesSlot = {
+  at: number
+  upload: number
+  download: number
+  proxy: number
+  direct: number
+  total: number
+}
+
+const filledSeries = computed<SeriesSlot[]>(() => {
   const raw = summary.value?.series ?? []
   if (!raw.length || !summary.value) return []
-  const byHour = new Map(raw.map((p) => [p.at, p]))
-  const startHour = Math.floor(summary.value.start / 3600) * 3600
-  const endHour = Math.floor(Math.max(summary.value.end - 1, summary.value.start) / 3600) * 3600
-  if (endHour - startHour > 744 * 3600) return raw
-  const result: { at: number; upload: number; download: number }[] = []
-  for (let at = startHour; at <= endHour; at += 3600) {
-    result.push(byHour.get(at) ?? { at, upload: 0, download: 0 })
+  const step = currentStep.value
+  const splitMap = new Map((summary.value.split_series ?? []).map((p) => [p.at, p]))
+  const bySlot = new Map(raw.map((p) => [p.at, p]))
+  const startSlot = Math.floor(summary.value.start / step) * step
+  const endSlot = Math.floor(Math.max(summary.value.end - 1, summary.value.start) / step) * step
+  const maxSlots = 744
+  if ((endSlot - startSlot) / step > maxSlots) {
+    return raw.map((p) => {
+      const sp = splitMap.get(p.at)
+      const proxy = sp ? sp.proxy_upload + sp.proxy_download : p.upload + p.download
+      const direct = sp ? sp.direct_upload + sp.direct_download : 0
+      return {
+        at: p.at,
+        upload: p.upload,
+        download: p.download,
+        proxy,
+        direct,
+        total: p.upload + p.download,
+      }
+    })
+  }
+  const result: SeriesSlot[] = []
+  for (let at = startSlot; at <= endSlot; at += step) {
+    const p = bySlot.get(at)
+    const sp = splitMap.get(at)
+    const upload = p?.upload ?? 0
+    const download = p?.download ?? 0
+    const proxy = sp ? sp.proxy_upload + sp.proxy_download : upload + download
+    const direct = sp ? sp.direct_upload + sp.direct_download : 0
+    result.push({ at, upload, download, proxy, direct, total: upload + download })
   }
   return result
 })
-const seriesMax = computed(() =>
-  Math.max(1, ...filledSeries.value.map((p) => p.upload + p.download)),
-)
+
+const seriesMax = computed(() => Math.max(1, ...filledSeries.value.map((p) => p.total)))
 const bytes = (n: number) => prettyBytesHelper(n, { binary: true })
 const date = (at: number | null) =>
   at
     ? new Date(at * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
     : '尚未采样'
-const hour = (at: number) =>
-  new Date(at * 1000).toLocaleString('zh-CN', {
+const slotLabel = (at: number) => {
+  if (currentStep.value < 3600) {
+    return new Date(at * 1000).toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+  }
+  return new Date(at * 1000).toLocaleString('zh-CN', {
     timeZone: 'Asia/Shanghai',
     month: 'numeric',
     day: 'numeric',
     hour: '2-digit',
     hour12: false,
   })
+}
+const pointTooltip = (point: SeriesSlot) =>
+  `${date(point.at)}\n上传 ${bytes(point.upload)}，下载 ${bytes(point.download)}\n代理 ${bytes(point.proxy)} · 直连 ${bytes(point.direct)}`
 const percent = (n: number, total: number) => `${total ? ((n / total) * 100).toFixed(1) : '0'}%`
 const eventCount = (kind: string) => summary.value?.events.find((e) => e.kind === kind)?.count ?? 0
+
+const canDrillDown = computed(() =>
+  ['device', 'app', 'policy', 'node', 'vps', 'source_ip'].includes(dimension.value),
+)
+function drillDown(row: StatsSummary['rows'][number]) {
+  if (!canDrillDown.value) return
+  if (dimension.value === 'device') {
+    if (row.key.startsWith('unbound:')) {
+      ipFilter.value = row.source_ip ?? row.label
+      dimension.value = 'host'
+    } else {
+      deviceFilter.value = row.key
+      dimension.value = 'app'
+    }
+  } else if (dimension.value === 'app') {
+    appFilter.value = row.key
+    dimension.value = 'host'
+  } else if (dimension.value === 'policy') {
+    policyFilter.value = row.key
+    dimension.value = 'host'
+  } else if (dimension.value === 'node') {
+    nodeFilter.value = row.key
+    dimension.value = 'host'
+  } else if (dimension.value === 'vps') {
+    vpsFilter.value = row.key
+    dimension.value = 'node'
+  } else if (dimension.value === 'source_ip') {
+    ipFilter.value = row.key
+    dimension.value = 'host'
+  }
+  void reload()
+}
+
 function range() {
   const now = Date.now() / 1000
+  if (period.value === '15m')
+    return { start: Math.floor(now - 15 * 60), end: Math.ceil(now), step: 60 }
+  if (period.value === '1h')
+    return { start: Math.floor(now - 3600), end: Math.ceil(now), step: 180 }
+  if (period.value === '6h')
+    return { start: Math.floor(now - 6 * 3600), end: Math.ceil(now), step: 900 }
   const cn = new Date((now + 8 * 3600) * 1000)
   const midnight =
     Date.UTC(cn.getUTCFullYear(), cn.getUTCMonth(), cn.getUTCDate()) / 1000 - 8 * 3600
@@ -538,8 +842,10 @@ function range() {
             ? midnight - 86400
             : midnight,
     end: period.value === 'yesterday' ? midnight : Math.ceil(now),
+    step: 3600,
   }
 }
+
 let generation = 0
 let activeAbort: AbortController | null = null
 async function reload() {
@@ -552,13 +858,16 @@ async function reload() {
   try {
     const nextStatus = await verifyStatsSource()
     if (current !== generation) return
-    const { start, end } = range()
+    const { start, end, step } = range()
     const query = new URLSearchParams({
       dimension: dimension.value,
       start: String(start),
       end: String(end),
+      step: String(step),
       device: deviceFilter.value,
+      app_category: appFilter.value,
       policy: policyFilter.value.trim(),
+      node: nodeFilter.value.trim(),
       source_ip: ipFilter.value.trim(),
       vps: vpsFilter.value.trim(),
     })
@@ -594,7 +903,13 @@ async function connect() {
   }
 }
 function clearFilters() {
-  deviceFilter.value = policyFilter.value = ipFilter.value = vpsFilter.value = ''
+  deviceFilter.value =
+    appFilter.value =
+    policyFilter.value =
+    nodeFilter.value =
+    ipFilter.value =
+    vpsFilter.value =
+      ''
   void reload()
 }
 function resetDevice() {
