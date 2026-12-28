@@ -190,6 +190,15 @@ def parse_snapshot_with_meta(raw):
     if not marker:
         raise ValueError('主路由 DHCP 响应缺少租约段')
     rest = rest.rsplit('ZASH_END',1)[0]
+    rest, custom_marker, custom_section = rest.partition('\nZASH_CUSTOM\n')
+    custom_names = {}
+    if custom_marker:
+        for entry in html.unescape(unquote(unquote(custom_section))).split('<'):
+            fields = entry.split('>')
+            if len(fields) >= 2 and MAC.fullmatch(fields[1].strip()):
+                cname = fields[0].strip().rstrip('.')
+                if cname and cname not in ('*', 'unknown') and len(cname) <= 100 and not any(ord(c) < 32 for c in cname):
+                    custom_names[fields[1].strip().lower()] = cname
     rest, clients_marker, clients_section = rest.partition('\nZASH_CLIENTS\n')
     online_clients = _parse_online_clients(clients_section) if clients_marker else {}
     topology = _parse_topology_tree(clients_section) if clients_marker else {'aps': [], 'clients': {}}
@@ -213,6 +222,18 @@ def parse_snapshot_with_meta(raw):
         if len(fields)>=4:
             record=valid_record(fields[2],fields[1],fields[3])
             if record:rows[record['ip']]=record
+    # 路由器客户端自定义昵称（custom_clientlist）优先于设备默认租约名（如中文名“青米智能插座”）
+    if custom_names:
+        for ip_key, rec in rows.items():
+            cname = custom_names.get(rec['mac'])
+            if cname:
+                rec['name'] = cname
+        # 若某 MAC 仅出现在在线拓扑里而未在租约中（如仅静态 IP 的设备），也补齐名称
+        for mac_l, info in (topology.get('clients') or {}).items():
+            if mac_l in custom_names and info.get('ip') and info['ip'] not in rows:
+                record = valid_record(info['ip'], mac_l, custom_names[mac_l])
+                if record:
+                    rows[record['ip']] = record
     # 显式静态名称优先于设备上报的租约名称；空静态名称不覆盖有效租约。
     for entry in html.unescape(unquote(unquote(static))).split('<'):
         fields=entry.split('>')

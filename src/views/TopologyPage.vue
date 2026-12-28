@@ -662,21 +662,42 @@
             </div>
           </dl>
 
-          <!-- 终端就地编辑名称与分类 -->
+          <!-- 终端 / 路由器 / AP 就地编辑名称与分类 -->
           <form
-            v-if="selectedNode.kind === 'client'"
+            v-if="
+              selectedNode.kind === 'client' ||
+              selectedNode.kind === 'router' ||
+              selectedNode.kind === 'ap'
+            "
             class="border-base-content/10 mt-2.5 flex flex-col gap-2 border-t pt-2.5"
             @submit.prevent="saveDeviceEdit"
           >
-            <div class="text-base-content/60 text-[11px] font-medium">补充 / 修改终端信息</div>
-            <input
-              v-model.trim="editName"
-              type="text"
-              class="input input-xs input-bordered w-full"
-              placeholder="输入自定义设备名称"
-              maxlength="100"
-            />
+            <div class="text-base-content/60 text-[11px] font-medium">
+              {{ selectedNode.kind === 'client' ? '补充 / 修改终端信息' : '修改路由 / AP 名称' }}
+            </div>
             <div class="flex items-center gap-1.5">
+              <input
+                v-model.trim="editName"
+                type="text"
+                class="input input-xs input-bordered flex-1"
+                :placeholder="
+                  selectedNode.kind === 'client' ? '输入自定义设备名称' : '例如：BE88U-主 / 客厅 AP'
+                "
+                maxlength="100"
+              />
+              <button
+                v-if="selectedNode.kind !== 'client'"
+                type="submit"
+                class="btn btn-xs btn-primary"
+                :disabled="savingEdit || !editName"
+              >
+                {{ savingEdit ? '保存中…' : '保存' }}
+              </button>
+            </div>
+            <div
+              v-if="selectedNode.kind === 'client'"
+              class="flex items-center gap-1.5"
+            >
               <select
                 v-model="editCategory"
                 class="select select-xs select-bordered flex-1"
@@ -1377,7 +1398,7 @@ const onNodeClick = (node: LayoutNode) => {
     return
   }
   selectedNode.value = node
-  editName.value = node.label
+  editName.value = node.label.replace(/\s+Wi-Fi$/, '')
   editCategory.value = node.category || 'other'
   editFeedback.value = ''
   editFeedbackError.value = false
@@ -1385,25 +1406,48 @@ const onNodeClick = (node: LayoutNode) => {
 
 const saveDeviceEdit = async () => {
   const node = selectedNode.value
-  if (!node || node.kind !== 'client' || !editName.value) return
+  if (
+    !node ||
+    (node.kind !== 'client' && node.kind !== 'router' && node.kind !== 'ap') ||
+    !editName.value
+  ) {
+    return
+  }
   savingEdit.value = true
   editFeedback.value = ''
   editFeedbackError.value = false
   try {
+    const isClient = node.kind === 'client'
     const rawId = node.deviceId || ''
-    const devId = rawId.startsWith('mac:') ? (node.mac ? `auto:${node.mac}` : '') : rawId
-    const ips = node.ips && node.ips.length > 0 ? node.ips : node.ip ? [node.ip] : []
+    const devId = isClient
+      ? rawId.startsWith('mac:')
+        ? node.mac
+          ? `auto:${node.mac}`
+          : ''
+        : rawId
+      : node.mac
+        ? `auto:${node.mac}`
+        : ''
+    const ips = isClient
+      ? node.ips && node.ips.length > 0
+        ? node.ips
+        : node.ip
+          ? [node.ip]
+          : []
+      : node.ip
+        ? [node.ip]
+        : []
     await statsRequest('devices', {
       id: devId,
       name: editName.value,
       ips,
-      category: editCategory.value,
+      ...(isClient ? { category: editCategory.value } : {}),
     })
     editFeedback.value = '已保存并同步到全站'
     await reload(true)
     const updated = layout.value.nodes.find(
       (n) =>
-        n.kind === 'client' && ((node.mac && n.mac === node.mac) || (node.ip && n.ip === node.ip)),
+        n.kind === node.kind && ((node.mac && n.mac === node.mac) || (node.ip && n.ip === node.ip)),
     )
     if (updated) selectedNode.value = updated
   } catch (e) {
