@@ -797,8 +797,12 @@ class Store:
                 self.db.execute('INSERT OR REPLACE INTO devices VALUES (?,?)', (device, name))
                 self.db.execute('INSERT OR REPLACE INTO device_origins VALUES (?,?)', (device, record['source']))
                 if not current_id:
+                    seen_recently = self.db.execute(
+                        'SELECT 1 FROM bindings WHERE ip=? AND device=? AND since>=? LIMIT 1',
+                        (address, device, now - 86400),
+                    ).fetchone()
                     self.db.execute('INSERT INTO bindings VALUES (?,?,?,NULL)', (address, device, now))
-                    if self._discovery_seeded:
+                    if self._discovery_seeded and not seen_recently:
                         self.db.execute(
                             'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
                             (now, 'ip', 'ip_change', 'blue', device, name, f"新分配地址 {address}（{record['source']}）"),

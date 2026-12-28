@@ -33,7 +33,11 @@ def _parse_online_clients(raw_json):
         return online
     if not isinstance(tree, dict):
         return online
-    for _ap_mac, bands in tree.items():
+    for ap_mac_raw, bands in tree.items():
+        if MAC.fullmatch(str(ap_mac_raw)):
+            ap_mac = str(ap_mac_raw).lower()
+            if ap_mac not in online:
+                online[ap_mac] = {'ip': '', 'band': 'AiMesh 节点', 'rssi': ''}
         if not isinstance(bands, dict):
             continue
         for band_key, clients in bands.items():

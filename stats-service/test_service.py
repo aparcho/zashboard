@@ -424,6 +424,7 @@ class AccountingTests(unittest.TestCase):
         )
         _, meta2 = parse_snapshot_with_meta(snap)
         self.assertEqual(meta2['online_clients']['aa:bb:cc:dd:ee:01']['band'], '5G')
+        self.assertEqual(meta2['online_clients']['24:4b:fe:d4:09:d8']['band'], 'AiMesh 节点')
         s.update_router_presence(meta2['online_clients'], now=1210)
         s.update_router_presence(meta2['online_clients'], now=1240)
         s.sample(payload(10, 20), now=1250)  # 虽无连接，但主路由物理在线表保活，不误报离线
