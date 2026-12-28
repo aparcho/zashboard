@@ -279,23 +279,22 @@
               top: `${node.y}px`,
               transform: 'translate(-50%, -50%)',
             }"
-            @pointerdown.stop
-            @click.stop="selectNode(node)"
+            @click.stop="onNodeClick(node)"
           >
             <!-- 1. WAN / 互联网节点 -->
             <div
               v-if="node.kind === 'wan'"
-              class="flex flex-col items-center gap-1 text-center"
+              class="flex flex-col items-center gap-1.5 text-center"
             >
               <div
-                class="bg-base-100 border-base-content/15 flex size-11 items-center justify-center rounded-full border shadow-xs"
+                class="bg-base-100 border-base-content/15 flex size-13 items-center justify-center rounded-full border shadow-xs"
               >
-                <GlobeAltIcon class="size-6 text-sky-500" />
+                <GlobeAltIcon class="size-7 text-sky-500" />
               </div>
-              <div class="text-xs font-semibold whitespace-nowrap">{{ node.label }}</div>
+              <div class="text-sm font-semibold whitespace-nowrap">{{ node.label }}</div>
               <div
                 v-if="node.sublabel"
-                class="text-base-content/55 font-mono text-[10px] whitespace-nowrap"
+                class="text-base-content/60 font-mono text-xs whitespace-nowrap"
               >
                 {{ node.sublabel }}
               </div>
@@ -311,8 +310,8 @@
                   class="bg-base-100 flex items-center justify-center rounded-xl border shadow-xs transition-colors"
                   :class="[
                     node.kind === 'router'
-                      ? 'h-11 w-14 border-sky-500/40'
-                      : 'border-base-content/15 h-12 w-10',
+                      ? 'h-12 w-16 border-sky-500/40'
+                      : 'border-base-content/15 h-13 w-11',
                     selectedNode?.id === node.id
                       ? 'ring-info ring-2'
                       : 'group-hover:border-info/60',
@@ -322,7 +321,7 @@
                   <svg
                     v-if="node.kind === 'router'"
                     viewBox="0 0 40 24"
-                    class="text-base-content/85 h-6 w-9"
+                    class="text-base-content/85 h-7 w-10"
                     fill="none"
                   >
                     <rect
@@ -374,7 +373,7 @@
                   <svg
                     v-else
                     viewBox="0 0 24 32"
-                    class="text-base-content/80 h-7 w-5"
+                    class="text-base-content/80 h-8 w-6"
                     fill="none"
                   >
                     <rect
@@ -407,22 +406,23 @@
                 <button
                   v-if="node.collapsible"
                   type="button"
-                  class="bg-info text-info-content hover:bg-info/90 absolute -right-3 flex size-5 items-center justify-center rounded-full text-xs leading-none font-bold shadow-xs"
+                  class="bg-info text-info-content hover:bg-info/90 absolute -right-3.5 flex size-6 items-center justify-center rounded-full text-sm leading-none font-bold shadow-xs"
                   :title="node.collapsed ? '展开子节点' : '折叠子节点'"
+                  @pointerdown.stop
                   @click.stop="toggleCollapse(node.id)"
                 >
                   {{ node.collapsed ? '+' : '−' }}
                 </button>
               </div>
 
-              <div class="max-w-36 truncate text-xs font-semibold">{{ node.label }}</div>
+              <div class="max-w-44 truncate text-sm font-semibold">{{ node.label }}</div>
               <div
                 v-if="node.sublabel"
-                class="text-base-content/55 text-[10px] whitespace-nowrap"
+                class="text-base-content/60 text-xs whitespace-nowrap"
               >
                 {{ node.sublabel }}
               </div>
-              <div class="font-mono text-[10px] whitespace-nowrap text-sky-600 dark:text-sky-400">
+              <div class="font-mono text-xs whitespace-nowrap text-sky-600 dark:text-sky-400">
                 ↑ {{ formatRate(node.upBps) }} · ↓ {{ formatRate(node.downBps) }}
               </div>
             </div>
@@ -433,7 +433,7 @@
               class="flex flex-col items-center gap-1"
             >
               <div
-                class="bg-base-100 flex items-center gap-2 rounded-full border py-1.5 pr-1.5 pl-2.5 shadow-xs transition-colors"
+                class="bg-base-100 flex items-center gap-2 rounded-full border py-1.5 pr-1.5 pl-3 shadow-xs transition-colors"
                 :class="
                   selectedNode?.id === node.id
                     ? 'border-info ring-info/40 ring-2'
@@ -441,32 +441,31 @@
                 "
               >
                 <span
-                  class="flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] text-white"
+                  class="flex size-6 shrink-0 items-center justify-center rounded-full text-white"
                   :style="{ backgroundColor: node.accent || '#0ea5e9' }"
                 >
                   <component
                     :is="groupIcon(node.groupKey)"
-                    class="size-3"
+                    class="size-3.5"
                   />
                 </span>
-                <span class="text-xs font-medium whitespace-nowrap">{{ node.label }}</span>
+                <span class="text-[13px] font-medium whitespace-nowrap">{{ node.label }}</span>
                 <span
-                  class="bg-base-200 text-base-content/70 rounded-full px-1.5 py-0.5 font-mono text-[10px]"
+                  class="bg-base-200 text-base-content/75 rounded-full px-2 py-0.5 font-mono text-xs"
                 >
                   {{ node.count }}
                 </span>
                 <button
                   type="button"
-                  class="bg-info text-info-content hover:bg-info/90 flex size-5 shrink-0 items-center justify-center rounded-full text-xs leading-none font-bold"
+                  class="bg-info text-info-content hover:bg-info/90 flex size-6 shrink-0 items-center justify-center rounded-full text-sm leading-none font-bold"
                   :title="node.collapsed ? '展开终端' : '折叠终端'"
+                  @pointerdown.stop
                   @click.stop="toggleCollapse(node.id)"
                 >
                   {{ node.collapsed ? '+' : '−' }}
                 </button>
               </div>
-              <div
-                class="font-mono text-[10px] whitespace-nowrap text-sky-600/90 dark:text-sky-400/90"
-              >
+              <div class="font-mono text-xs whitespace-nowrap text-sky-600/90 dark:text-sky-400/90">
                 ↑ {{ formatRate(node.upBps) }} · ↓ {{ formatRate(node.downBps) }}
               </div>
             </div>
@@ -474,47 +473,56 @@
             <!-- 4. 终端设备节点 -->
             <div
               v-else
-              class="group flex flex-col items-center gap-0.5 text-center"
+              class="group flex flex-col items-center gap-1 text-center"
               :class="!node.online && 'opacity-55'"
             >
               <div
-                class="bg-base-100 relative flex size-10 items-center justify-center rounded-xl border shadow-xs transition-all"
+                class="bg-base-100 relative flex size-11 items-center justify-center rounded-xl border shadow-xs transition-all"
                 :class="
                   selectedNode?.id === node.id
                     ? 'border-info ring-info/40 ring-2'
-                    : 'border-base-content/12 group-hover:border-info/60'
+                    : 'border-base-content/15 group-hover:border-info/60'
                 "
               >
                 <component
                   :is="deviceIcon(node.deviceKind)"
-                  class="size-5"
+                  class="size-5.5"
                   :class="node.online ? 'text-base-content/85' : 'text-base-content/45'"
                 />
                 <span
-                  class="border-base-100 absolute -top-0.5 -right-0.5 size-2.5 rounded-full border-2"
+                  class="border-base-100 absolute -top-0.5 -right-0.5 size-3 rounded-full border-2"
                   :class="node.online ? 'bg-emerald-500' : 'bg-base-content/35'"
                 />
               </div>
-              <div class="max-w-36 truncate text-[11px] font-semibold">
+              <div class="max-w-44 truncate text-[13px] font-semibold">
                 {{ node.label }}
               </div>
-              <div class="text-base-content/55 max-w-36 truncate text-[10px]">
+              <div class="text-base-content/60 max-w-44 truncate text-xs">
                 {{ node.sublabel }}
               </div>
               <div
                 v-if="node.upBps > 0 || node.downBps > 0"
-                class="font-mono text-[10px] whitespace-nowrap text-sky-600 dark:text-sky-400"
+                class="font-mono text-xs whitespace-nowrap text-sky-600 dark:text-sky-400"
               >
                 ↑ {{ formatRate(node.upBps) }} · ↓ {{ formatRate(node.downBps) }}
               </div>
               <div
                 v-else
-                class="text-base-content/40 font-mono text-[10px] whitespace-nowrap"
+                class="text-base-content/45 font-mono text-xs whitespace-nowrap"
               >
                 {{ node.online ? '空闲' : '离线' }}
               </div>
             </div>
           </div>
+        </div>
+
+        <!-- 右下角操作提示与当前缩放比 -->
+        <div
+          class="bg-base-100/85 border-base-content/10 text-base-content/60 pointer-events-none absolute right-4 bottom-4 z-10 hidden items-center gap-2 rounded-full border px-3 py-1 text-[11px] backdrop-blur-xs sm:flex"
+        >
+          <span>拖拽 / 双指平移 · 捏合或 Ctrl+滚轮缩放</span>
+          <span class="text-base-content/30">|</span>
+          <span class="font-mono">{{ Math.round(scale * 100) }}%</span>
         </div>
 
         <!-- 左下角画布控制条 -->
@@ -543,7 +551,7 @@
             type="button"
             class="btn btn-ghost btn-xs btn-square"
             title="居中适配"
-            @click="fitView"
+            @click="fitView(false)"
           >
             <ViewfinderCircleIcon class="size-3.5" />
           </button>
@@ -803,6 +811,7 @@ const panX = ref(40)
 const panY = ref(40)
 const scale = ref(1)
 let dragging = false
+let draggedMoved = false
 let dragStartX = 0
 let dragStartY = 0
 let dragOriginX = 0
@@ -1057,11 +1066,11 @@ const treeRoot = computed<TreeItem | null>(() => {
 
 // 横向树自动布局（Reingold-Tilford 简化版：按叶子槽位自底向上居中）
 const COL_X: Record<number, number> = {
-  0: 90,
-  1: 290,
-  2: 530,
-  3: 790,
-  4: 1070,
+  0: 100,
+  1: 330,
+  2: 610,
+  3: 920,
+  4: 1250,
 }
 
 const layout = computed<{
@@ -1071,18 +1080,18 @@ const layout = computed<{
   height: number
 }>(() => {
   const root = treeRoot.value
-  if (!root) return { nodes: [], edges: [], width: 1200, height: 600 }
+  if (!root) return { nodes: [], edges: [], width: 1360, height: 680 }
 
   const nodes: LayoutNode[] = []
   const edges: LayoutEdge[] = []
-  const leafGap = 104
-  const padY = 72
+  const leafGap = 128
+  const padY = 88
   let cursorY = padY
 
   const visit = (item: TreeItem, depth: number): { x: number; y: number } => {
     const isCollapsed = collapsedIds.value.has(item.id)
     const visibleChildren = isCollapsed ? [] : item.children
-    const x = COL_X[depth] ?? 90 + depth * 260
+    const x = COL_X[depth] ?? 100 + depth * 300
     let y: number
 
     if (visibleChildren.length === 0) {
@@ -1094,8 +1103,8 @@ const layout = computed<{
       for (let i = 0; i < visibleChildren.length; i++) {
         const child = visibleChildren[i]
         const pt = childCoords[i]
-        const startX = x + (item.kind === 'group' ? 76 : item.kind === 'router' ? 36 : 28)
-        const endX = pt.x - (child.kind === 'group' ? 76 : child.kind === 'client' ? 28 : 28)
+        const startX = x + (item.kind === 'group' ? 92 : item.kind === 'router' ? 44 : 34)
+        const endX = pt.x - (child.kind === 'group' ? 92 : child.kind === 'client' ? 32 : 34)
         const dx = Math.max(40, (endX - startX) * 0.5)
         const cx1 = startX + dx
         const cy1 = y
@@ -1165,7 +1174,7 @@ const toggleCollapse = (id: string) => {
 
 const expandAll = () => {
   collapsedIds.value = new Set()
-  nextTick(fitView)
+  nextTick(() => fitView(false))
 }
 
 const collapseGroups = () => {
@@ -1177,10 +1186,10 @@ const collapseGroups = () => {
   }
   walk(treeRoot.value)
   collapsedIds.value = next
-  nextTick(fitView)
+  nextTick(() => fitView(true))
 }
 
-const fitView = () => {
+const fitView = (keepReadable = false) => {
   const el = viewportRef.value
   if (!el) return
   const vw = el.clientWidth
@@ -1188,13 +1197,16 @@ const fitView = () => {
   if (!vw || !vh) return
   const { width, height } = layout.value
   const pad = 48
-  const nextScale = Math.min(
-    1.15,
-    Math.max(0.38, Math.min((vw - pad * 2) / width, (vh - pad * 2) / height)),
-  )
+  const rawScale = Math.min((vw - pad * 2) / width, (vh - pad * 2) / height)
+  const minScale = keepReadable ? (vw < 768 ? 0.72 : 0.85) : 0.45
+  const nextScale = Math.min(1.1, Math.max(minScale, rawScale))
   scale.value = nextScale
-  panX.value = Math.round((vw - width * nextScale) / 2)
-  panY.value = Math.round((vh - height * nextScale) / 2)
+  panX.value = Math.round(width * nextScale <= vw ? (vw - width * nextScale) / 2 : pad)
+  panY.value = Math.round(
+    height * nextScale <= vh
+      ? (vh - height * nextScale) / 2
+      : Math.max(56, (vh - height * nextScale) / 2),
+  )
 }
 
 const zoomBy = (factor: number) => {
@@ -1202,7 +1214,7 @@ const zoomBy = (factor: number) => {
   if (!el) return
   const cx = el.clientWidth / 2
   const cy = el.clientHeight / 2
-  const next = Math.min(2.2, Math.max(0.3, scale.value * factor))
+  const next = Math.min(2.2, Math.max(0.4, scale.value * factor))
   const ratio = next / scale.value
   panX.value = cx - (cx - panX.value) * ratio
   panY.value = cy - (cy - panY.value) * ratio
@@ -1212,6 +1224,7 @@ const zoomBy = (factor: number) => {
 const onPointerDown = (e: PointerEvent) => {
   if (e.button !== 0) return
   dragging = true
+  draggedMoved = false
   dragStartX = e.clientX
   dragStartY = e.clientY
   dragOriginX = panX.value
@@ -1221,8 +1234,15 @@ const onPointerDown = (e: PointerEvent) => {
 
 const onPointerMove = (e: PointerEvent) => {
   if (!dragging) return
-  panX.value = dragOriginX + (e.clientX - dragStartX)
-  panY.value = dragOriginY + (e.clientY - dragStartY)
+  const dx = e.clientX - dragStartX
+  const dy = e.clientY - dragStartY
+  if (!draggedMoved && Math.hypot(dx, dy) > 4) {
+    draggedMoved = true
+  }
+  if (draggedMoved) {
+    panX.value = dragOriginX + dx
+    panY.value = dragOriginY + dy
+  }
 }
 
 const onPointerUp = () => {
@@ -1232,18 +1252,29 @@ const onPointerUp = () => {
 const onWheel = (e: WheelEvent) => {
   const el = viewportRef.value
   if (!el) return
-  const rect = el.getBoundingClientRect()
-  const mx = e.clientX - rect.left
-  const my = e.clientY - rect.top
-  const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1
-  const next = Math.min(2.2, Math.max(0.3, scale.value * factor))
-  const ratio = next / scale.value
-  panX.value = mx - (mx - panX.value) * ratio
-  panY.value = my - (my - panY.value) * ratio
-  scale.value = next
+  // 双指捏合（ctrlKey）或 Cmd/Ctrl + 滚轮：以指针为中心平滑缩放
+  if (e.ctrlKey || e.metaKey) {
+    const rect = el.getBoundingClientRect()
+    const mx = e.clientX - rect.left
+    const my = e.clientY - rect.top
+    const factor = Math.min(1.16, Math.max(0.86, Math.exp(-e.deltaY * 0.008)))
+    const next = Math.min(2.2, Math.max(0.4, scale.value * factor))
+    const ratio = next / scale.value
+    panX.value = mx - (mx - panX.value) * ratio
+    panY.value = my - (my - panY.value) * ratio
+    scale.value = next
+    return
+  }
+  // 普通双指滑动 / 滚轮：原生平滑平移画布
+  panX.value -= e.deltaX
+  panY.value -= e.deltaY
 }
 
-const selectNode = (node: LayoutNode) => {
+const onNodeClick = (node: LayoutNode) => {
+  if (draggedMoved) {
+    draggedMoved = false
+    return
+  }
   selectedNode.value = node
 }
 
@@ -1315,8 +1346,8 @@ const initSmartCollapse = () => {
   const next = new Set<string>()
   const walk = (item: TreeItem | null) => {
     if (!item) return
-    // 默认折叠超过 6 台且当前无活跃流量的分组，保持首屏清爽
-    if (item.kind === 'group' && item.children.length > 6 && item.upBps + item.downBps < 1024) {
+    // 首屏默认折叠全部终端分组，呈现清晰清爽的宏观拓扑，点 + 按需展开对应分组
+    if (item.kind === 'group') {
       next.add(item.id)
     }
     for (const c of item.children) walk(c)
@@ -1337,7 +1368,7 @@ const reload = async (manual = false) => {
       await nextTick()
       initSmartCollapse()
       await nextTick()
-      fitView()
+      fitView(true)
     }
   } catch (e) {
     error.value = e instanceof Error ? e.message : '加载拓扑数据失败'
@@ -1347,7 +1378,7 @@ const reload = async (manual = false) => {
 }
 
 watch([groupMode, scopeFilter], () => {
-  nextTick(fitView)
+  nextTick(() => fitView(true))
 })
 
 let timer: number | undefined

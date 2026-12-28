@@ -31,10 +31,7 @@
             type="button"
             class="btn btn-xs"
             :class="groupFilter === f.id ? 'btn-primary' : 'btn-ghost'"
-            @click="
-              groupFilter = f.id
-              reload(true)
-            "
+            @click="selectGroup(f.id)"
           >
             {{ f.label }}
           </button>
@@ -291,6 +288,11 @@ const formatDayLabel = (dayKey: string) => {
   if (dayKey === todayKey) return `今天 ${md}`
   if (dayKey === yesterdayKey) return `昨天 ${md}`
   return dayKey
+}
+
+function selectGroup(id: string) {
+  groupFilter.value = id
+  reload(true)
 }
 
 function toggleExpand(id: string) {
