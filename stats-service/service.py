@@ -558,9 +558,27 @@ class Store:
         days, rem_h = divmod(hrs, 24)
         return f'{days} 天 {rem_h} 小时'
 
+    def _lookup_cached_link(self, dev_id, src_ip, now):
+        topo = self._router_topology
+        if not topo or not topo.get('clients') or now - topo.get('updated_at', 0) > 300:
+            return ''
+        info = None
+        if dev_id.startswith('auto:'):
+            info = topo['clients'].get(dev_id[5:].lower())
+        if not info and src_ip:
+            for item in topo['clients'].values():
+                if item.get('ip') == src_ip:
+                    info = item
+                    break
+        if not info:
+            return ''
+        band = info.get('band') or ''
+        rssi = info.get('rssi') or ''
+        return f'{band} ({rssi} dBm)' if (band and rssi and band != '有线') else band
+
     def _observe_presence_locked(self, active_devices, now, offline_grace=180):
-        # 当已接入主路由物理在线列表时，离线防抖缩短至 90s（双源任一在线即保活，既灵敏又防静默误报）。
-        grace = 90 if self._router_presence_ready else offline_grace
+        # 双源离线防抖设为 150s（覆盖至少两次 60s 主路由轮询，容忍 2.4G↔5G 漫游切换与进门弱信号空窗）。
+        grace = 150 if self._router_presence_ready else offline_grace
         if not self._presence_ready:
             for dev_id, (name, src_ip) in active_devices.items():
                 self._presence[dev_id] = {'online': True, 'since': now, 'last_seen': now, 'name': name, 'ip': src_ip}
@@ -570,7 +588,9 @@ class Store:
             state = self._presence.get(dev_id)
             if not state or not state['online']:
                 self._presence[dev_id] = {'online': True, 'since': now, 'last_seen': now, 'name': name, 'ip': src_ip}
-                self._pending_timeline.append((now, 'presence', 'online', 'ok', dev_id, name, f'设备上线 ({src_ip})'))
+                link_desc = self._lookup_cached_link(dev_id, src_ip, now)
+                detail = ' · '.join(p for p in ['设备上线', link_desc, src_ip] if p) if link_desc else f'设备上线 ({src_ip})'
+                self._pending_timeline.append((now, 'presence', 'online', 'ok', dev_id, name, detail))
             else:
                 state['last_seen'] = now
                 state['name'] = name
