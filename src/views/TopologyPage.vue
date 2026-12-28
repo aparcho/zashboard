@@ -225,7 +225,7 @@
         @pointerup="onPointerUp"
         @pointercancel="onPointerUp"
         @wheel.prevent="onWheel"
-        @click="selectedNode = null"
+        @click="onViewportClick"
       >
         <!-- 粒子动画画布（跟随缩放和平移） -->
         <canvas
@@ -275,7 +275,8 @@
           <div
             v-for="node in layout.nodes"
             :key="node.id"
-            class="absolute"
+            class="absolute rounded-2xl px-2 py-1.5 transition-colors"
+            :class="node.kind !== 'wan' && 'hover:bg-base-100/65 cursor-pointer'"
             :style="{
               left: `${node.x}px`,
               top: `${node.y}px`,
@@ -919,6 +920,7 @@ const panY = ref(40)
 const scale = ref(1)
 let dragging = false
 let draggedMoved = false
+let activePointerId: number | null = null
 let dragStartX = 0
 let dragStartY = 0
 let dragOriginX = 0
@@ -1347,19 +1349,26 @@ const onPointerDown = (e: PointerEvent) => {
   if (e.button !== 0) return
   dragging = true
   draggedMoved = false
+  activePointerId = e.pointerId
   dragStartX = e.clientX
   dragStartY = e.clientY
   dragOriginX = panX.value
   dragOriginY = panY.value
-  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
 }
 
 const onPointerMove = (e: PointerEvent) => {
   if (!dragging) return
   const dx = e.clientX - dragStartX
   const dy = e.clientY - dragStartY
-  if (!draggedMoved && Math.hypot(dx, dy) > 4) {
+  if (!draggedMoved && Math.hypot(dx, dy) > 5) {
     draggedMoved = true
+    if (activePointerId !== null && viewportRef.value) {
+      try {
+        viewportRef.value.setPointerCapture(activePointerId)
+      } catch {
+        // ignore if pointer already released
+      }
+    }
   }
   if (draggedMoved) {
     panX.value = dragOriginX + dx
@@ -1367,8 +1376,24 @@ const onPointerMove = (e: PointerEvent) => {
   }
 }
 
-const onPointerUp = () => {
+const onPointerUp = (e: PointerEvent) => {
+  if (activePointerId !== null && viewportRef.value?.hasPointerCapture?.(e.pointerId)) {
+    try {
+      viewportRef.value.releasePointerCapture(e.pointerId)
+    } catch {
+      // ignore
+    }
+  }
   dragging = false
+  activePointerId = null
+}
+
+const onViewportClick = () => {
+  if (draggedMoved) {
+    draggedMoved = false
+    return
+  }
+  selectedNode.value = null
 }
 
 const onWheel = (e: WheelEvent) => {
