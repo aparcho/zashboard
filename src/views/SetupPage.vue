@@ -181,6 +181,7 @@ if (urlBackend) {
 } else if (backendList.value.length === 0) {
   const candidates: SetupForm[] = []
   if (originBackend) {
+    candidates.push({ ...originBackend, secondaryPath: '/mihomo' })
     candidates.push(originBackend)
     if (originBackend.port !== '9090') {
       candidates.push({ ...originBackend, port: '9090', secondaryPath: '' })
