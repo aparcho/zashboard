@@ -659,6 +659,54 @@ class Store:
                 'updated_at': at,
             }
 
+    _OUI_VENDORS = {
+        # Apple
+        '00:1c:b3': 'Apple', '00:25:00': 'Apple', '28:cf:da': 'Apple', '3c:15:c2': 'Apple',
+        '40:a6:d9': 'Apple', '50:bc:96': 'Apple', '64:a2:f9': 'Apple', '70:56:81': 'Apple',
+        '7c:d1:c3': 'Apple', '88:66:a5': 'Apple', 'a4:83:e7': 'Apple', 'ac:bc:32': 'Apple',
+        'bc:52:b7': 'Apple', 'c0:c7:db': 'Apple', 'd0:d2:b0': 'Apple', 'd4:a3:3d': 'Apple',
+        'dc:a9:04': 'Apple', 'f0:18:98': 'Apple', 'f4:5c:89': 'Apple',
+        # 小米 / 米家 / Aqara / 绿米
+        '04:cf:8c': 'Xiaomi / 米家', '28:6c:07': 'Xiaomi / 米家', '34:ce:00': 'Xiaomi / 米家',
+        '50:ec:50': 'Xiaomi / 米家', '54:48:e6': 'Aqara / 绿米', '64:90:c1': 'Xiaomi / 米家',
+        '78:11:dc': 'Xiaomi / 米家', '7c:49:eb': 'Xiaomi / 米家', '9c:99:a0': 'Xiaomi / 米家',
+        'b0:e2:35': 'Xiaomi / 米家', 'f0:b4:29': 'Xiaomi / 米家',
+        # 华硕 / 路由器 / 网络
+        '24:4b:fe': 'ASUS / 华硕', '60:cf:84': 'ASUS / 华硕', '04:d4:c4': 'ASUS / 华硕',
+        'ac:9e:17': 'ASUS / 华硕', 'bc:ee:7b': 'ASUS / 华硕', '00:aa:bb': '以太网适配器',
+        # 虚拟化 / 服务器 / NAS
+        'bc:24:11': 'Proxmox VE', '00:0c:29': 'VMware', '52:54:00': 'QEMU / KVM',
+        '00:11:32': 'Synology / 群晖', '00:14:ee': 'Western Digital', 'b8:27:eb': 'Raspberry Pi',
+        'dc:a6:32': 'Raspberry Pi', 'e4:5f:01': 'Raspberry Pi',
+        # 影音 / 游戏 / 显卡 / PC
+        '00:04:4b': 'NVIDIA', 'e4:0d:36': 'Intel / PC', '6c:1f:f7': 'Intel / PC',
+        '08:e9:f6': '智能家电 / IoT', '00:1f:a7': 'Sony', '7c:bb:8a': 'Nintendo',
+        '98:b6:e9': 'Nintendo', 'dc:68:eb': 'Nintendo', '00:0e:58': 'Sonos',
+        # 常见 IoT 模组（乐鑫 / 涂鸦 / 海康 / 华为 / 三星）
+        '24:0a:c4': 'Espressif (ESP IoT)', '30:ae:a4': 'Espressif (ESP IoT)',
+        '7c:9e:bd': 'Espressif (ESP IoT)', 'a4:cf:12': 'Espressif (ESP IoT)',
+        '10:d5:61': 'Tuya / 涂鸦 IoT', 'd8:1f:12': 'Tuya / 涂鸦 IoT',
+        '28:57:be': 'Hikvision / 海康', '44:19:b6': 'Hikvision / 海康',
+        '00:e0:fc': 'Huawei / 华为', '48:46:fb': 'Huawei / 华为',
+        '00:16:32': 'Samsung', '5c:3c:27': 'Samsung',
+    }
+
+    @classmethod
+    def _lookup_vendor(cls, mac):
+        m = str(mac or '').strip().lower()
+        if len(m) < 8 or ':' not in m:
+            return ''
+        prefix = m[:8]
+        if prefix in cls._OUI_VENDORS:
+            return cls._OUI_VENDORS[prefix]
+        try:
+            first_octet = int(m[:2], 16)
+            if first_octet & 0x02:
+                return '随机 MAC（隐私地址）'
+        except ValueError:
+            pass
+        return ''
+
     @staticmethod
     def _classify_device(name, mac='', band=''):
         low = str(name or '').lower()
@@ -712,10 +760,52 @@ class Store:
             devices = {r['id']: r['name'] for r in db.execute('SELECT id,name FROM devices')}
             active_bindings = list(db.execute('SELECT ip,device FROM bindings WHERE until IS NULL'))
             wan_ip = self.meta('last_wan_ip', '', conn=db)
+            custom_cats = self.meta('device_categories', {}, conn=db) or {}
+            # 近期 24 小时每源 IP 访问流量 Top 3 域名（辅助识别未知终端）
+            recent_since = int((now - 86400) // 60) * 60
+            recent_hosts_by_ip = {}
+            for r in db.execute(
+                '''SELECT source_ip, host, SUM(upload + download) AS total
+                   FROM buckets
+                   WHERE minute >= ? AND host != '' AND host != ?
+                   GROUP BY source_ip, host
+                   ORDER BY source_ip, total DESC''',
+                (recent_since, OVERFLOW_HOST),
+            ):
+                lst = recent_hosts_by_ip.setdefault(r['source_ip'], [])
+                if len(lst) < 3:
+                    lst.append(r['host'])
         ip_to_dev = {r['ip']: r['device'] for r in active_bindings}
         dev_to_ips = {}
         for r in active_bindings:
             dev_to_ips.setdefault(r['device'], []).append(r['ip'])
+
+        def hosts_for_ips(ips):
+            out = []
+            for a in ips:
+                for h in recent_hosts_by_ip.get(a, []):
+                    if h not in out:
+                        out.append(h)
+                    if len(out) >= 3:
+                        return out
+            return out
+
+        def resolve_category(dev_id, name, mac_l, band):
+            category, device_kind = self._classify_device(name, mac_l, band)
+            override = custom_cats.get(dev_id)
+            if isinstance(override, dict) and override.get('category') in ('personal', 'media', 'iot', 'server', 'other'):
+                category = override['category']
+                if override.get('device_kind'):
+                    device_kind = override['device_kind']
+                elif category == 'iot':
+                    device_kind = 'iot'
+                elif category == 'media':
+                    device_kind = 'tv'
+                elif category == 'server':
+                    device_kind = 'server'
+                elif category == 'personal' and device_kind in ('iot', 'server', 'tv', 'generic'):
+                    device_kind = 'phone'
+            return category, device_kind
 
         stale_before = now - max(6.0, float(config.get('interval', 1)) * 4.0)
         def rate_for_ips(ips):
@@ -790,13 +880,14 @@ class Store:
                 rssi = None
             ap_id = ap_id_by_mac.get(str(info.get('ap_mac') or '').lower(), primary_ap_id)
             up_bps, down_bps = rate_for_ips(ips)
-            category, device_kind = self._classify_device(name, mac_l, band)
+            category, device_kind = resolve_category(dev_id, name, mac_l, band)
             seen_devs.add(dev_id)
             seen_ips.update(ips)
             clients.append({
                 'id': dev_id,
                 'mac': mac_l,
                 'ip': src_ip or (ips[0] if ips else ''),
+                'ips': ips,
                 'name': name,
                 'ap_id': ap_id,
                 'band': band,
@@ -804,6 +895,8 @@ class Store:
                 'online': True,
                 'category': category,
                 'device_kind': device_kind,
+                'vendor': self._lookup_vendor(mac_l),
+                'recent_hosts': hosts_for_ips(ips),
                 'up_bps': up_bps,
                 'down_bps': down_bps,
                 'last_seen': topo.get('updated_at') or now,
@@ -826,11 +919,12 @@ class Store:
             up_bps, down_bps = rate_for_ips(ips)
             is_online = bool((pstate and pstate.get('online')) or up_bps > 0 or down_bps > 0)
             band = '有线' if is_online else '未知'
-            category, device_kind = self._classify_device(name, mac_l, band)
+            category, device_kind = resolve_category(dev_id, name, mac_l, band)
             clients.append({
                 'id': dev_id,
                 'mac': mac_l,
                 'ip': primary_ip,
+                'ips': ips,
                 'name': name,
                 'ap_id': primary_ap_id,
                 'band': band,
@@ -838,6 +932,8 @@ class Store:
                 'online': is_online,
                 'category': category,
                 'device_kind': device_kind,
+                'vendor': self._lookup_vendor(mac_l),
+                'recent_hosts': hosts_for_ips(ips),
                 'up_bps': up_bps,
                 'down_bps': down_bps,
                 'last_seen': (pstate or {}).get('last_seen', 0),
@@ -1014,6 +1110,15 @@ class Store:
                 self.db.execute('UPDATE bindings SET until=? WHERE ip=? AND until IS NULL', (now, address))
             for address in set(addresses) - current:
                 self.db.execute('INSERT INTO bindings VALUES (?,?,?,NULL)', (address, device_id, now))
+            raw_cat = data.get('category')
+            if raw_cat is not None:
+                cats = dict(self.meta('device_categories', {}) or {})
+                cat_val = str(raw_cat).strip().lower()
+                if cat_val in ('personal', 'media', 'iot', 'server', 'other'):
+                    cats[device_id] = {'category': cat_val}
+                else:
+                    cats.pop(device_id, None)
+                self.set_meta('device_categories', cats)
             self.db.execute(
                 'INSERT INTO timeline_events(ts,grp,kind,tone,device,title,detail) VALUES (?,?,?,?,?,?,?)',
                 (now, 'operation', 'device_save', 'blue', device_id, f'更新设备绑定：{name}', f'关联 {len(addresses)} 个地址' if addresses else '已解除全部地址绑定'),

@@ -615,6 +615,13 @@
               <dd class="font-mono uppercase">{{ selectedNode.mac }}</dd>
             </div>
             <div
+              v-if="selectedNode.vendor"
+              class="flex justify-between py-1.5"
+            >
+              <dt class="text-base-content/60">硬件厂商</dt>
+              <dd class="font-medium">{{ selectedNode.vendor }}</dd>
+            </div>
+            <div
               v-if="selectedNode.band"
               class="flex justify-between py-1.5"
             >
@@ -635,7 +642,66 @@
                 ↑ {{ formatRate(selectedNode.upBps) }} · ↓ {{ formatRate(selectedNode.downBps) }}
               </dd>
             </div>
+            <div
+              v-if="selectedNode.recentHosts?.length"
+              class="py-1.5"
+            >
+              <dt class="text-base-content/60 mb-1">近 24h 访问域名线索</dt>
+              <dd class="flex flex-wrap gap-1">
+                <span
+                  v-for="h in selectedNode.recentHosts"
+                  :key="h"
+                  class="bg-base-200 text-base-content/80 max-w-full truncate rounded px-1.5 py-0.5 font-mono text-[10px]"
+                  :title="h"
+                >
+                  {{ h }}
+                </span>
+              </dd>
+            </div>
           </dl>
+
+          <!-- 终端就地编辑名称与分类 -->
+          <form
+            v-if="selectedNode.kind === 'client'"
+            class="border-base-content/10 mt-2.5 flex flex-col gap-2 border-t pt-2.5"
+            @submit.prevent="saveDeviceEdit"
+          >
+            <div class="text-base-content/60 text-[11px] font-medium">补充 / 修改终端信息</div>
+            <input
+              v-model.trim="editName"
+              type="text"
+              class="input input-xs input-bordered w-full"
+              placeholder="输入自定义设备名称"
+              maxlength="100"
+            />
+            <div class="flex items-center gap-1.5">
+              <select
+                v-model="editCategory"
+                class="select select-xs select-bordered flex-1"
+                aria-label="设备分类"
+              >
+                <option value="personal">个人终端</option>
+                <option value="media">影音与音频</option>
+                <option value="server">服务器与网络</option>
+                <option value="iot">智能家居 IoT</option>
+                <option value="other">其他终端</option>
+              </select>
+              <button
+                type="submit"
+                class="btn btn-xs btn-primary"
+                :disabled="savingEdit || !editName"
+              >
+                {{ savingEdit ? '保存中…' : '保存' }}
+              </button>
+            </div>
+            <p
+              v-if="editFeedback"
+              class="text-[11px]"
+              :class="editFeedbackError ? 'text-error' : 'text-success'"
+            >
+              {{ editFeedback }}
+            </p>
+          </form>
 
           <div
             v-if="selectedNode.kind === 'client' && selectedNode.ip"
@@ -692,6 +758,7 @@ interface TopologyClient {
   id: string
   mac: string
   ip: string
+  ips?: string[]
   name: string
   ap_id: string
   band: string
@@ -699,6 +766,8 @@ interface TopologyClient {
   online: boolean
   category: 'personal' | 'media' | 'iot' | 'server' | 'other'
   device_kind: string
+  vendor?: string
+  recent_hosts?: string[]
   up_bps: number
   down_bps: number
   last_seen: number
@@ -729,8 +798,13 @@ interface LayoutNode {
   accent?: string
   groupKey?: string
   deviceKind?: string
+  deviceId?: string
+  category?: TopologyClient['category']
   ip?: string
+  ips?: string[]
   mac?: string
+  vendor?: string
+  recentHosts?: string[]
   band?: string
   rssi?: number | null
 }
@@ -764,8 +838,13 @@ interface TreeItem {
   accent?: string
   groupKey?: string
   deviceKind?: string
+  deviceId?: string
+  category?: TopologyClient['category']
   ip?: string
+  ips?: string[]
   mac?: string
+  vendor?: string
+  recentHosts?: string[]
   band?: string
   rssi?: number | null
   children: TreeItem[]
@@ -801,6 +880,11 @@ const showOffline = ref(false)
 const onlyActiveTraffic = ref(false)
 const mobileFilterOpen = ref(false)
 const selectedNode = ref<LayoutNode | null>(null)
+const editName = ref('')
+const editCategory = ref<TopologyClient['category']>('other')
+const savingEdit = ref(false)
+const editFeedback = ref('')
+const editFeedbackError = ref(false)
 const collapsedIds = ref<Set<string>>(new Set())
 const hasInitializedFit = ref(false)
 
@@ -942,8 +1026,13 @@ const makeClientNode = (c: TopologyClient): TreeItem => ({
   downBps: c.down_bps,
   online: c.online,
   deviceKind: c.device_kind,
+  deviceId: c.id,
+  category: c.category,
   ip: c.ip,
+  ips: c.ips,
   mac: c.mac,
+  vendor: c.vendor,
+  recentHosts: c.recent_hosts,
   band: c.band,
   rssi: c.rssi,
   children: [],
@@ -1146,8 +1235,13 @@ const layout = computed<{
       accent: item.accent,
       groupKey: item.groupKey,
       deviceKind: item.deviceKind,
+      deviceId: item.deviceId,
+      category: item.category,
       ip: item.ip,
+      ips: item.ips,
       mac: item.mac,
+      vendor: item.vendor,
+      recentHosts: item.recentHosts,
       band: item.band,
       rssi: item.rssi,
     })
@@ -1276,6 +1370,41 @@ const onNodeClick = (node: LayoutNode) => {
     return
   }
   selectedNode.value = node
+  editName.value = node.label
+  editCategory.value = node.category || 'other'
+  editFeedback.value = ''
+  editFeedbackError.value = false
+}
+
+const saveDeviceEdit = async () => {
+  const node = selectedNode.value
+  if (!node || node.kind !== 'client' || !editName.value) return
+  savingEdit.value = true
+  editFeedback.value = ''
+  editFeedbackError.value = false
+  try {
+    const rawId = node.deviceId || ''
+    const devId = rawId.startsWith('mac:') ? (node.mac ? `auto:${node.mac}` : '') : rawId
+    const ips = node.ips && node.ips.length > 0 ? node.ips : node.ip ? [node.ip] : []
+    await statsRequest('devices', {
+      id: devId,
+      name: editName.value,
+      ips,
+      category: editCategory.value,
+    })
+    editFeedback.value = '已保存并同步到全站'
+    await reload(true)
+    const updated = layout.value.nodes.find(
+      (n) =>
+        n.kind === 'client' && ((node.mac && n.mac === node.mac) || (node.ip && n.ip === node.ip)),
+    )
+    if (updated) selectedNode.value = updated
+  } catch (e) {
+    editFeedbackError.value = true
+    editFeedback.value = e instanceof Error ? e.message : '保存失败'
+  } finally {
+    savingEdit.value = false
+  }
 }
 
 const jumpToConnections = (ip: string) => {
