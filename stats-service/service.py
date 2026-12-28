@@ -1106,9 +1106,11 @@ class Store:
             self.db.execute('INSERT OR REPLACE INTO devices VALUES (?,?)', (device_id, name))
             self.db.execute('INSERT OR REPLACE INTO device_origins VALUES (?,?)', (device_id, 'manual'))
             current = {r[0] for r in self.db.execute('SELECT ip FROM bindings WHERE device=? AND until IS NULL', (device_id,))}
-            for address in current - set(addresses):
+            keep_ips = bool(data.get('keep_ips'))
+            final_addresses = sorted(set(addresses) | current) if keep_ips else addresses
+            for address in current - set(final_addresses):
                 self.db.execute('UPDATE bindings SET until=? WHERE ip=? AND until IS NULL', (now, address))
-            for address in set(addresses) - current:
+            for address in set(final_addresses) - current:
                 self.db.execute('INSERT INTO bindings VALUES (?,?,?,NULL)', (address, device_id, now))
             raw_cat = data.get('category')
             if raw_cat is not None:
@@ -1151,8 +1153,15 @@ class Store:
                 if not name:
                     continue
                 device = current_id or desired
-                self.db.execute('INSERT OR REPLACE INTO devices VALUES (?,?)', (device, name))
-                self.db.execute('INSERT OR REPLACE INTO device_origins VALUES (?,?)', (device, record['source']))
+                target_origin = self.db.execute('SELECT origin FROM device_origins WHERE device=?', (device,)).fetchone()
+                is_manual_target = bool(target_origin and target_origin[0] == 'manual')
+                if not is_manual_target:
+                    self.db.execute('INSERT OR REPLACE INTO devices VALUES (?,?)', (device, name))
+                    self.db.execute('INSERT OR REPLACE INTO device_origins VALUES (?,?)', (device, record['source']))
+                else:
+                    row_name = self.db.execute('SELECT name FROM devices WHERE id=?', (device,)).fetchone()
+                    if row_name:
+                        name = row_name[0]
                 if not current_id:
                     seen_recently = self.db.execute(
                         'SELECT 1 FROM bindings WHERE ip=? AND device=? AND since>=? LIMIT 1',

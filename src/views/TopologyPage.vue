@@ -1466,6 +1466,7 @@ const saveDeviceEdit = async () => {
       id: devId,
       name: editName.value,
       ips,
+      keep_ips: true,
       ...(isClient ? { category: editCategory.value } : {}),
     })
     editFeedback.value = '已保存并同步到全站'
