@@ -823,7 +823,8 @@ class Store:
                 'last_seen': (pstate or {}).get('last_seen', 0),
             })
 
-        clients.sort(key=lambda x: (not x['online'], -(x['up_bps'] + x['down_bps']), x['name'].lower()))
+        # 拓扑节点采用稳定排序（在线优先、再按名称与 IP），避免实时速率波动导致节点上下跳动
+        clients.sort(key=lambda x: (not x['online'], x['name'].lower(), x['ip'], x['mac']))
         total_up, total_down, total_at = live_total
         if total_at < stale_before:
             total_up = total_down = 0.0
