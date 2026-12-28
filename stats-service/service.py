@@ -260,6 +260,9 @@ class Store:
         self._presence_ready = False
         self._router_presence_ready = False
         self._discovery_seeded = False
+        self._live_rates = {}
+        self._live_total = (0.0, 0.0, 0.0)
+        self._router_topology = {'aps': [], 'clients': {}, 'router_host': '', 'updated_at': 0.0}
         self._checkpoint = self.meta('checkpoint')
         self._chain_since = self.meta('chain_since')
         self._interrupted = bool(self.meta('interrupted', False))
@@ -435,6 +438,7 @@ class Store:
                 self._minute_targets.clear()
             observed_up = observed_down = 0
             active_devices = {}
+            per_ip_delta = {}
             next_snapshots = {}
             for c in connections:
                 cid = c['id']
@@ -460,6 +464,8 @@ class Store:
                 if dev_id:
                     active_devices[dev_id] = (device_names.get(dev_id, source), source)
                 if up or down:
+                    prev_d = per_ip_delta.get(source)
+                    per_ip_delta[source] = (prev_d[0] + up, prev_d[1] + down) if prev_d else (up, down)
                     chain = c.get('chains') or []
                     # Each connection contributes once to every actual chain member.
                     # Nested groups overlap; never sum these counters into global totals.
@@ -505,6 +511,14 @@ class Store:
             # Global deltas and attributed deltas are independent: never manufacture per-device traffic.
             total_up = 0 if baseline else payload['uploadTotal'] - previous['uploadTotal']
             total_down = 0 if baseline else payload['downloadTotal'] - previous['downloadTotal']
+            if not baseline and previous and now > previous['at']:
+                dt = max(0.2, now - previous['at'])
+                for src_ip, (du, dd) in per_ip_delta.items():
+                    self._live_rates[src_ip] = (du / dt, dd / dt, now)
+                stale_before = now - max(6.0, interval * 4.0)
+                for src_ip in [k for k, v in self._live_rates.items() if v[2] < stale_before]:
+                    self._live_rates.pop(src_ip, None)
+                self._live_total = (max(0.0, total_up / dt), max(0.0, total_down / dt), now)
             prev_cov = self._pending_coverage.get(minute)
             if prev_cov:
                 self._pending_coverage[minute] = (
@@ -611,6 +625,220 @@ class Store:
                         events_to_write,
                     )
                     self._version += 1
+
+    def update_router_topology(self, topology, router_host='', now=None):
+        """缓存主路由 AiMesh 拓扑树（AP 节点与终端物理归属）。"""
+        if not isinstance(topology, dict):
+            return
+        at = time.time() if now is None else float(now)
+        with self.lock:
+            self._router_topology = {
+                'aps': list(topology.get('aps') or []),
+                'clients': dict(topology.get('clients') or {}),
+                'router_host': str(router_host or '').strip(),
+                'updated_at': at,
+            }
+
+    @staticmethod
+    def _classify_device(name, mac='', band=''):
+        low = str(name or '').lower()
+        m = str(mac or '').lower()
+        # 服务器 / 网络设备
+        if (
+            any(k in low for k in ('proxmox', 'pve', 'debian', 'ubuntu', 'openwrt', 'nas', 'fnos', 'synology',
+                                   'unraid', 'docker', 'linux', 'raspberry', 'server', 'be88u', 'rt-', 'router',
+                                   'ap-', 'switch', 'mikrotik', 'esxi', 'truenas', 'istore', 'immortal'))
+            or m.startswith(('bc:24:11', '00:14:ee', '00:0c:29', '52:54:00'))
+        ):
+            return 'server', 'server'
+        # 影音与音频
+        if any(k in low for k in ('appletv', 'apple-tv', 'apple tv', 'homepod', 'tv', 'sony', 'lgwebos',
+                                  'sonos', 'bose', 'marshall', 'speaker', 'audio', 'shield', 'firetv',
+                                  'playstation', 'ps5', 'ps4', 'xbox', 'nintendo', 'airplay', 'projector', 'atv')):
+            return 'media', 'tv'
+        # 智能家居 IoT
+        if (
+            any(k in low for k in ('xiaomi', 'mijia', 'aqara', 'tuya', 'esp', 'yeelight', 'roborock', 'dreame',
+                                   'camera', 'cam', 'sensor', 'lamp', 'light', 'plug', 'curtain', 'vacuum',
+                                   'washer', 'fridge', 'aircon', 'midea', 'gree', 'haier', 'switchbot',
+                                   'homekit', 'matter', 'iot', 'lumi', 'chuangmi', 'zhimi', 'yunmi', 'miot'))
+            or m.startswith(('78:11:dc', '54:48:e6', '04:cf:8c', '64:90:c1', '28:6c:07', '34:ce:00', '50:ec:50'))
+        ):
+            return 'iot', 'iot'
+        # 个人终端细分图标
+        if any(k in low for k in ('macbook', 'imac', 'mac-', 'macmini', 'macstudio', 'thinkpad', 'laptop', 'desktop', 'pc', 'win-', 'windows')):
+            return 'personal', 'laptop'
+        if any(k in low for k in ('ipad', 'tablet', 'pad')):
+            return 'personal', 'tablet'
+        if any(k in low for k in ('watch',)):
+            return 'personal', 'watch'
+        if any(k in low for k in ('iphone', 'pixel', 'galaxy', 'oneplus', 'oppo', 'vivo', 'redmi', 'huawei', 'honor', 'phone', 'android', 'mi-')):
+            return 'personal', 'phone'
+        if band == '有线':
+            return 'server', 'server'
+        if band == '2.4G':
+            return 'iot', 'iot'
+        return 'other', 'generic'
+
+    def topology_snapshot(self, config):
+        """生成实时全屋网络拓扑图快照（WAN -> 主路由 -> AP/有线 -> 终端 + 实时速率）。"""
+        now = time.time()
+        with self.lock:
+            topo = dict(self._router_topology)
+            live_rates = dict(self._live_rates)
+            live_total = self._live_total
+            presence = {k: dict(v) for k, v in self._presence.items()}
+        with self.read_conn() as db:
+            devices = {r['id']: r['name'] for r in db.execute('SELECT id,name FROM devices')}
+            active_bindings = list(db.execute('SELECT ip,device FROM bindings WHERE until IS NULL'))
+            wan_ip = self.meta('last_wan_ip', '', conn=db)
+        ip_to_dev = {r['ip']: r['device'] for r in active_bindings}
+        dev_to_ips = {}
+        for r in active_bindings:
+            dev_to_ips.setdefault(r['device'], []).append(r['ip'])
+
+        stale_before = now - max(6.0, float(config.get('interval', 1)) * 4.0)
+        def rate_for_ips(ips):
+            up = down = 0.0
+            for a in ips:
+                entry = live_rates.get(a)
+                if entry and entry[2] >= stale_before:
+                    up += entry[0]
+                    down += entry[1]
+            return round(up, 1), round(down, 1)
+
+        router_host = topo.get('router_host') or (config.get('router_dhcp') or {}).get('host', '') or '192.168.50.1'
+        raw_aps = topo.get('aps') or []
+        aps = []
+        ap_id_by_mac = {}
+        primary_ap_id = ''
+        ap_macs = set()
+        for idx, ap in enumerate(raw_aps):
+            ap_mac = str(ap.get('mac') or '').lower()
+            ap_macs.add(ap_mac)
+            ap_id = f'ap:{ap_mac}' if ap_mac else f'ap:{idx}'
+            ap_id_by_mac[ap_mac] = ap_id
+            is_primary = bool(ap.get('is_primary'))
+            ap_ip = str(ap.get('ip') or (router_host if is_primary else ''))
+            dev_id = ip_to_dev.get(ap_ip) or (f'auto:{ap_mac}' if f'auto:{ap_mac}' in devices else '')
+            ap_name = devices.get(dev_id) or (f'主路由 ({ap_ip})' if is_primary and ap_ip else (f'AP ({ap_ip})' if ap_ip else f'AP-{ap_mac[-5:].upper()}'))
+            if is_primary:
+                primary_ap_id = ap_id
+            aps.append({
+                'id': ap_id,
+                'mac': ap_mac,
+                'name': ap_name,
+                'ip': ap_ip,
+                'is_primary': is_primary,
+                'uplink': ap.get('uplink') or ('WAN' if is_primary else '有线回程'),
+            })
+        if not aps:
+            primary_ap_id = 'ap:primary'
+            aps.append({
+                'id': primary_ap_id,
+                'mac': '',
+                'name': f'主路由 ({router_host})' if router_host else '主路由',
+                'ip': router_host,
+                'is_primary': True,
+                'uplink': 'WAN',
+            })
+        elif not primary_ap_id:
+            primary_ap_id = aps[0]['id']
+            aps[0]['is_primary'] = True
+
+        clients = []
+        seen_devs = set()
+        seen_ips = set()
+        raw_clients = topo.get('clients') or {}
+        for mac, info in raw_clients.items():
+            mac_l = str(mac).lower()
+            if mac_l in ap_macs:
+                continue
+            src_ip = str(info.get('ip') or '').strip()
+            dev_id = ip_to_dev.get(src_ip) or (f'auto:{mac_l}' if f'auto:{mac_l}' in devices else f'mac:{mac_l}')
+            # 合并同一物理设备多 IP（如 IPv4 + IPv6）的实时速率
+            ips = list(dict.fromkeys([a for a in ([src_ip] + dev_to_ips.get(dev_id, [])) if a]))
+            name = devices.get(dev_id) or src_ip or mac_l.upper()
+            band = str(info.get('band') or '有线')
+            rssi_raw = str(info.get('rssi') or '').strip()
+            try:
+                rssi = int(rssi_raw) if rssi_raw else None
+            except ValueError:
+                rssi = None
+            ap_id = ap_id_by_mac.get(str(info.get('ap_mac') or '').lower(), primary_ap_id)
+            up_bps, down_bps = rate_for_ips(ips)
+            category, device_kind = self._classify_device(name, mac_l, band)
+            seen_devs.add(dev_id)
+            seen_ips.update(ips)
+            clients.append({
+                'id': dev_id,
+                'mac': mac_l,
+                'ip': src_ip or (ips[0] if ips else ''),
+                'name': name,
+                'ap_id': ap_id,
+                'band': band,
+                'rssi': rssi,
+                'online': True,
+                'category': category,
+                'device_kind': device_kind,
+                'up_bps': up_bps,
+                'down_bps': down_bps,
+                'last_seen': topo.get('updated_at') or now,
+            })
+
+        # 补充仅在 Mihomo / 设备库中已知的终端（在线但未出现在 clientlist 或离线历史设备）
+        for dev_id, name in devices.items():
+            if dev_id in seen_devs:
+                continue
+            mac_l = dev_id[5:].lower() if dev_id.startswith('auto:') else ''
+            if mac_l and mac_l in ap_macs:
+                continue
+            ips = dev_to_ips.get(dev_id, [])
+            if any(a in seen_ips for a in ips):
+                continue
+            primary_ip = next((a for a in ips if ':' not in a), ips[0] if ips else '')
+            if primary_ip and primary_ip == router_host:
+                continue
+            pstate = presence.get(dev_id)
+            up_bps, down_bps = rate_for_ips(ips)
+            is_online = bool((pstate and pstate.get('online')) or up_bps > 0 or down_bps > 0)
+            band = '有线' if is_online else '未知'
+            category, device_kind = self._classify_device(name, mac_l, band)
+            clients.append({
+                'id': dev_id,
+                'mac': mac_l,
+                'ip': primary_ip,
+                'name': name,
+                'ap_id': primary_ap_id,
+                'band': band,
+                'rssi': None,
+                'online': is_online,
+                'category': category,
+                'device_kind': device_kind,
+                'up_bps': up_bps,
+                'down_bps': down_bps,
+                'last_seen': (pstate or {}).get('last_seen', 0),
+            })
+
+        clients.sort(key=lambda x: (not x['online'], -(x['up_bps'] + x['down_bps']), x['name'].lower()))
+        total_up, total_down, total_at = live_total
+        if total_at < stale_before:
+            total_up = total_down = 0.0
+        sum_up = sum(c['up_bps'] for c in clients)
+        sum_down = sum(c['down_bps'] for c in clients)
+        router_node = next((a for a in aps if a['is_primary']), aps[0])
+        return {
+            'generated_at': now,
+            'topology_updated_at': topo.get('updated_at') or 0,
+            'wan_ip': wan_ip,
+            'router': {
+                **router_node,
+                'up_bps': round(max(total_up, sum_up), 1),
+                'down_bps': round(max(total_down, sum_down), 1),
+            },
+            'aps': aps,
+            'clients': clients,
+        }
 
     def record_timeline(self, grp, kind, tone, title, detail='', device='', ts=None):
         at = time.time() if ts is None else float(ts)
@@ -1322,6 +1550,8 @@ def make_handler(store, config):
                     self.reply(200, store.query(parse_qs(urlsplit(self.path).query)))
                 elif path == '/api/stats/timeline':
                     self.reply(200, store.timeline(parse_qs(urlsplit(self.path).query)))
+                elif path == '/api/stats/topology':
+                    self.reply(200, store.topology_snapshot(config))
                 elif path == '/api/stats/devices':
                     self.reply(200, store.devices())
                 elif path == '/api/stats/nodes':

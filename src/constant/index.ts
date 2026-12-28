@@ -5,6 +5,7 @@ import {
   CubeTransparentIcon,
   DocumentTextIcon,
   GlobeAltIcon,
+  ShareIcon,
   Squares2X2Icon,
   SwatchIcon,
 } from '@heroicons/vue/24/outline'
@@ -265,6 +266,7 @@ export enum ROUTE_NAME {
   rules = 'rules',
   trafficStats = 'trafficStats',
   timeline = 'timeline',
+  topology = 'topology',
   settings = 'settings',
   setup = 'setup',
 }
@@ -272,6 +274,7 @@ export enum ROUTE_NAME {
 export const ROUTE_ICON_MAP = {
   [ROUTE_NAME.trafficStats]: Squares2X2Icon,
   [ROUTE_NAME.timeline]: ClockIcon,
+  [ROUTE_NAME.topology]: ShareIcon,
   [ROUTE_NAME.overview]: Squares2X2Icon,
   [ROUTE_NAME.proxies]: GlobeAltIcon,
   [ROUTE_NAME.connections]: ArrowsRightLeftIcon,

@@ -5,6 +5,7 @@ const zh: LANG_MESSAGE = {
   clientHostname: '源主机',
   trafficStats: '流量统计',
   timeline: '时光机',
+  topology: '拓扑图',
   setup: '配置',
   overview: '概览',
   proxies: '代理',

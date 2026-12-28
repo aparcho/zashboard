@@ -22,6 +22,125 @@ def valid_record(address, mac, name):
     return {'ip':address,'mac':mac.lower(),'name':name,'source':'主路由 DHCP'}
 
 
+def _normalize_band(band_key):
+    b_upper = str(band_key).upper()
+    if b_upper.startswith('WIRED'):
+        return '有线'
+    if b_upper.startswith('6G'):
+        return '6G'
+    if b_upper.startswith('5G'):
+        return '5G'
+    if b_upper.startswith('2G'):
+        return '2.4G'
+    return str(band_key)
+
+
+def _parse_topology_tree(raw_json):
+    """解析华硕 AiMesh /tmp/clientlist.json，保留 AP 归属树并去除有线桥接重复项。"""
+    empty = {'aps': [], 'clients': {}}
+    if not raw_json.strip():
+        return empty
+    try:
+        tree = json.loads(raw_json)
+    except ValueError:
+        return empty
+    if not isinstance(tree, dict):
+        return empty
+
+    ap_macs = [str(k).lower() for k in tree.keys() if MAC.fullmatch(str(k))]
+    ap_set = set(ap_macs)
+    ap_prefixes = {m[:14] for m in ap_set}
+    ap_info = {m: {'mac': m, 'ip': '', 'uplink': '', 'parent_mac': ''} for m in ap_macs}
+
+    # 第一遍：识别各 AP 的 IP 与回程方式
+    for ap_mac_raw, bands in tree.items():
+        if not MAC.fullmatch(str(ap_mac_raw)) or not isinstance(bands, dict):
+            continue
+        parent_mac = str(ap_mac_raw).lower()
+        for band_key, clients in bands.items():
+            if not isinstance(clients, dict):
+                continue
+            band = _normalize_band(band_key)
+            for mac_raw, info in clients.items():
+                if not MAC.fullmatch(str(mac_raw)):
+                    continue
+                mac = str(mac_raw).lower()
+                info = info if isinstance(info, dict) else {}
+                cand_ip = str(info.get('ip') or '').strip()
+                try:
+                    cand_ip = str(ipaddress.ip_address(cand_ip)) if cand_ip and cand_ip != '0.0.0.0' else ''
+                except ValueError:
+                    cand_ip = ''
+                if mac in ap_set and mac != parent_mac:
+                    if cand_ip and not ap_info[mac]['ip']:
+                        ap_info[mac]['ip'] = cand_ip
+                    ap_info[mac]['parent_mac'] = parent_mac
+                    ap_info[mac]['uplink'] = '有线回程' if band == '有线' else f'{band} 无线回程'
+                elif not cand_ip and mac[:14] in ap_prefixes:
+                    # AiMesh 无线回程射频口（如 60:cf:84:00:9f:9c 对应 60:cf:84:00:9f:98）
+                    for target_ap in ap_macs:
+                        if target_ap != parent_mac and target_ap[:14] == mac[:14] and not ap_info[target_ap]['uplink']:
+                            ap_info[target_ap]['parent_mac'] = parent_mac
+                            ap_info[target_ap]['uplink'] = f'{band} 无线回程'
+
+    # 判定主路由：没有 parent_mac 的第一个 AP（或首个 AP）
+    primary_mac = next((m for m in ap_macs if not ap_info[m]['parent_mac']), ap_macs[0] if ap_macs else '')
+    aps = []
+    for m in ap_macs:
+        is_primary = (m == primary_mac)
+        aps.append({
+            'mac': m,
+            'ip': ap_info[m]['ip'],
+            'is_primary': is_primary,
+            'uplink': 'WAN' if is_primary else (ap_info[m]['uplink'] or '有线回程'),
+        })
+
+    # 第二遍：提取终端归属（无线优先于有线；卫星 AP 有线优先于主路由有线）
+    clients_map = {}
+    for ap_mac_raw, bands in tree.items():
+        if not MAC.fullmatch(str(ap_mac_raw)) or not isinstance(bands, dict):
+            continue
+        ap_mac = str(ap_mac_raw).lower()
+        is_primary = (ap_mac == primary_mac)
+        for band_key, clients in bands.items():
+            if not isinstance(clients, dict):
+                continue
+            band = _normalize_band(band_key)
+            for mac_raw, info in clients.items():
+                if not MAC.fullmatch(str(mac_raw)):
+                    continue
+                mac = str(mac_raw).lower()
+                if mac in ap_set:
+                    continue
+                info = info if isinstance(info, dict) else {}
+                cand_ip = str(info.get('ip') or '').strip()
+                try:
+                    cand_ip = str(ipaddress.ip_address(cand_ip)) if cand_ip and cand_ip != '0.0.0.0' else ''
+                except ValueError:
+                    cand_ip = ''
+                if not cand_ip and mac[:14] in ap_prefixes:
+                    continue
+                rssi = str(info.get('rssi') or '').strip()
+                # 优先级：无线(3) > 卫星AP有线(2) > 主路由有线(1)
+                prio = 3 if band != '有线' else (1 if is_primary else 2)
+                prev = clients_map.get(mac)
+                if not prev or prio > prev['_prio']:
+                    clients_map[mac] = {
+                        'mac': mac,
+                        'ip': cand_ip or (prev['ip'] if prev else ''),
+                        'ap_mac': ap_mac,
+                        'band': band,
+                        'rssi': rssi,
+                        '_prio': prio,
+                    }
+                elif not prev['ip'] and cand_ip:
+                    prev['ip'] = cand_ip
+
+    for item in clients_map.values():
+        item.pop('_prio', None)
+    return {'aps': aps, 'clients': clients_map}
+
+
 def _parse_online_clients(raw_json):
     """解析华硕 AiMesh /tmp/clientlist.json，提取全屋实时在线物理客户端。"""
     online = {}
@@ -43,17 +162,7 @@ def _parse_online_clients(raw_json):
         for band_key, clients in bands.items():
             if not isinstance(clients, dict):
                 continue
-            b_upper = str(band_key).upper()
-            if b_upper.startswith('WIRED'):
-                band = '有线'
-            elif b_upper.startswith('6G'):
-                band = '6G'
-            elif b_upper.startswith('5G'):
-                band = '5G'
-            elif b_upper.startswith('2G'):
-                band = '2.4G'
-            else:
-                band = str(band_key)
+            band = _normalize_band(band_key)
             for mac_raw, info in clients.items():
                 if not MAC.fullmatch(str(mac_raw)):
                     continue
@@ -83,6 +192,7 @@ def parse_snapshot_with_meta(raw):
     rest = rest.rsplit('ZASH_END',1)[0]
     rest, clients_marker, clients_section = rest.partition('\nZASH_CLIENTS\n')
     online_clients = _parse_online_clients(clients_section) if clients_marker else {}
+    topology = _parse_topology_tree(clients_section) if clients_marker else {'aps': [], 'clients': {}}
     leases, wan_marker, wan_section = rest.partition('\nZASH_WAN\n')
     wan_ip = ''
     if wan_marker:
@@ -109,7 +219,7 @@ def parse_snapshot_with_meta(raw):
         if len(fields)>=4:
             record=valid_record(fields[1],fields[0],fields[3])
             if record:rows[record['ip']]=record
-    return list(rows.values()), {'wan_ip': wan_ip, 'online_clients': online_clients}
+    return list(rows.values()), {'wan_ip': wan_ip, 'online_clients': online_clients, 'topology': topology}
 
 
 def parse_snapshot(raw):

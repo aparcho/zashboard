@@ -5,6 +5,7 @@ const ru: LANG_MESSAGE = {
   clientHostname: 'Исходный хост',
   trafficStats: '流量统计',
   timeline: 'Хронология',
+  topology: 'Топология',
   setup: 'Настройка',
   overview: 'Обзор',
   proxies: 'Прокси',

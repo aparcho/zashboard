@@ -5,6 +5,7 @@ const zhTW: LANG_MESSAGE = {
   clientHostname: '來源主機',
   trafficStats: '流量统计',
   timeline: '時光機',
+  topology: '拓撲圖',
   setup: '配置',
   overview: '概覽',
   proxies: '代理',

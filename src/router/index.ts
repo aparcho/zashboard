@@ -28,6 +28,11 @@ const childrenRouter = [
     component: () => import('@/views/TimelinePage.vue'),
   },
   {
+    path: 'topology',
+    name: ROUTE_NAME.topology,
+    component: () => import('@/views/TopologyPage.vue'),
+  },
+  {
     path: 'proxies',
     name: ROUTE_NAME.proxies,
     component: ProxiesPage,

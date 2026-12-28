@@ -3,6 +3,7 @@ const en = {
   clientHostname: 'Source host',
   trafficStats: '流量统计',
   timeline: 'Timeline',
+  topology: 'Topology',
   setup: 'Setup',
   overview: 'Overview',
   proxies: 'Proxies',

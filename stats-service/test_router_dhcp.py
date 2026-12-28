@@ -58,3 +58,37 @@ class RouterDHCPTests(unittest.TestCase):
             rows=fetch_router_dhcp({'host':'192.168.1.1','user':'admin','identity_file':'/private/key'})
             self.assertEqual(rows[0]['name'],'dhcp-laptop')
             self.assertNotEqual(run.call_args.kwargs['env']['HOME'],'/')
+
+    def test_topology_tree_deduplicates_satellite_wifi_and_backhaul(self):
+        from router_dhcp import _parse_topology_tree
+        raw = '''{
+          "60:CF:84:00:6D:C8": {
+            "5G": {"60:CF:84:00:9F:9C": {"ip": "", "rssi": "-53"}},
+            "5G_1": {"D2:98:74:E4:1D:40": {"ip": "192.168.50.142", "rssi": "-49"}},
+            "wired_mac": {
+              "E4:0D:36:10:54:50": {"ip": "192.168.50.239"},
+              "24:4B:FE:D4:09:D8": {"ip": "192.168.50.215"},
+              "BC:24:11:63:7B:74": {"ip": "192.168.50.4"}
+            }
+          },
+          "60:CF:84:00:9F:98": {
+            "2G_3": {"CA:25:9D:E2:E5:1E": {"ip": "192.168.50.223", "rssi": "-38"}}
+          },
+          "24:4B:FE:D4:09:D8": {
+            "5G": {"E4:0D:36:10:54:50": {"ip": "192.168.50.239", "rssi": "-44"}}
+          }
+        }'''
+        topo = _parse_topology_tree(raw)
+        aps = {a['mac']: a for a in topo['aps']}
+        self.assertTrue(aps['60:cf:84:00:6d:c8']['is_primary'])
+        self.assertEqual(aps['24:4b:fe:d4:09:d8']['ip'], '192.168.50.215')
+        self.assertEqual(aps['24:4b:fe:d4:09:d8']['uplink'], '有线回程')
+        self.assertEqual(aps['60:cf:84:00:9f:98']['uplink'], '5G 无线回程')
+        clients = topo['clients']
+        # 卫星 AP 5G 终端优先于主路由 wired_mac 桥接记录
+        self.assertEqual(clients['e4:0d:36:10:54:50']['ap_mac'], '24:4b:fe:d4:09:d8')
+        self.assertEqual(clients['e4:0d:36:10:54:50']['band'], '5G')
+        # 无线回程射频口与 AP 自身不作为终端叶子出现
+        self.assertNotIn('60:cf:84:00:9f:9c', clients)
+        self.assertNotIn('24:4b:fe:d4:09:d8', clients)
+        self.assertIn('bc:24:11:63:7b:74', clients)
