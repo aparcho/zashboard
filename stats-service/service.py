@@ -666,7 +666,7 @@ class Store:
         ):
             return 'iot', 'iot'
         # 个人终端细分图标
-        if any(k in low for k in ('macbook', 'imac', 'mac-', 'macmini', 'macstudio', 'thinkpad', 'laptop', 'desktop', 'pc', 'win-', 'windows')):
+        if any(k in low for k in ('macbook', 'mbp', 'imac', 'mac-', 'macmini', 'macstudio', 'thinkpad', 'laptop', 'desktop', 'pc', 'win-', 'windows')):
             return 'personal', 'laptop'
         if any(k in low for k in ('ipad', 'tablet', 'pad')):
             return 'personal', 'tablet'
@@ -721,6 +721,9 @@ class Store:
             is_primary = bool(ap.get('is_primary'))
             ap_ip = str(ap.get('ip') or (router_host if is_primary else ''))
             dev_id = ip_to_dev.get(ap_ip) or (f'auto:{ap_mac}' if f'auto:{ap_mac}' in devices else '')
+            if not ap_ip and dev_id:
+                cand_ips = dev_to_ips.get(dev_id, [])
+                ap_ip = next((a for a in cand_ips if ':' not in a), cand_ips[0] if cand_ips else '')
             ap_name = devices.get(dev_id) or (f'主路由 ({ap_ip})' if is_primary and ap_ip else (f'AP ({ap_ip})' if ap_ip else f'AP-{ap_mac[-5:].upper()}'))
             if is_primary:
                 primary_ap_id = ap_id
