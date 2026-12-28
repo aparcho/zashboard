@@ -248,12 +248,13 @@
               v-for="edge in layout.edges"
               :key="edge.id"
             >
-              <!-- 柔和宽光带 -->
+              <!-- 柔和宽光带（宽度随实时速率平滑变化） -->
               <path
                 :d="edge.path"
                 fill="none"
+                class="transition-[stroke-width,stroke-opacity] duration-500"
                 :stroke="edge.offline ? 'currentColor' : '#38bdf8'"
-                :stroke-opacity="edge.offline ? 0.14 : edge.rate > 1024 ? 0.24 : 0.13"
+                :stroke-opacity="edge.offline ? 0.14 : edge.rate >= 128 ? 0.22 : 0.12"
                 :stroke-width="edge.ribbonWidth"
                 stroke-linecap="round"
               />
@@ -261,9 +262,10 @@
               <path
                 :d="edge.path"
                 fill="none"
+                class="transition-[stroke-opacity] duration-500"
                 :stroke="edge.offline ? 'currentColor' : '#0ea5e9'"
-                :stroke-opacity="edge.offline ? 0.22 : edge.rate > 1024 ? 0.45 : 0.22"
-                :stroke-width="edge.offline ? 1.2 : 1.5"
+                :stroke-opacity="edge.offline ? 0.22 : edge.rate >= 128 ? 0.38 : 0.2"
+                :stroke-width="edge.offline ? 1.2 : 1.2"
                 :stroke-dasharray="edge.offline ? '4 4' : undefined"
               />
             </g>
@@ -1200,7 +1202,12 @@ const layout = computed<{
         const cx2 = endX - dx
         const cy2 = pt.y
         const rate = child.upBps + child.downBps
-        const ribbonWidth = !child.online ? 2.5 : rate >= 500_000 ? 11 : rate >= 10_000 ? 7.5 : 4.5
+        // 对数连续映射流带宽：空闲 2.5px -> Kbps 5~9px -> Mbps 11~18px -> 100Mbps+ 24px
+        const ribbonWidth = !child.online
+          ? 2
+          : rate < 128
+            ? 2.5
+            : Math.min(24, Math.max(4, +(3.5 + Math.log10(rate / 128) * 4.6).toFixed(1)))
         edges.push({
           id: `${item.id}->${child.id}`,
           x1: startX,
@@ -1441,27 +1448,28 @@ const renderParticles = (ts: number) => {
       for (const edge of layout.value.edges) {
         if (edge.offline) continue
         const rate = edge.rate
-        const active = rate > 256
+        const active = rate >= 128
         const count = !active
-          ? 2
-          : Math.min(18, Math.max(4, Math.round(Math.log10(rate + 10) * 2.8)))
-        const speed = !active ? 0.12 : Math.min(0.85, 0.22 + Math.log10(rate / 100 + 1) * 0.14)
-        const spread = Math.max(1.5, edge.ribbonWidth * 0.32)
+          ? 1
+          : Math.min(36, Math.max(4, Math.round(3 + Math.log10(rate / 128 + 1) * 7.2)))
+        const speed = !active ? 0.09 : Math.min(0.92, 0.2 + Math.log10(rate / 128 + 1) * 0.15)
+        const spread = active ? Math.max(1.5, edge.ribbonWidth * 0.42) : 0.8
 
         for (let i = 0; i < count; i++) {
           const seed = (i * 0.6180339 + edge.id.length * 0.13) % 1
           const t = (sec * speed + seed) % 1
           const px = evalCubic(edge.x1, edge.cx1, edge.cx2, edge.x2, t)
           const py = evalCubic(edge.y1, edge.cy1, edge.cy2, edge.y2, t)
-          const jitter = Math.sin(i * 12.7 + t * 6.28) * spread
-          const radius = active ? 1.55 + (i % 2) * 0.55 : 1.2
+          const lane = ((i * 0.7548776) % 1) * 2 - 1
+          const jitter = lane * spread + Math.sin(i * 12.7 + t * 6.28) * Math.min(2, spread * 0.25)
+          const radius = active ? 1.45 + (i % 3) * 0.35 : 1.1
           ctx.beginPath()
           ctx.arc(px, py + jitter, radius, 0, Math.PI * 2)
           ctx.fillStyle = active
             ? i % 3 === 0
-              ? 'rgba(37, 99, 235, 0.72)'
-              : 'rgba(14, 165, 233, 0.68)'
-            : 'rgba(56, 189, 248, 0.35)'
+              ? 'rgba(37, 99, 235, 0.75)'
+              : 'rgba(14, 165, 233, 0.65)'
+            : 'rgba(56, 189, 248, 0.3)'
           ctx.fill()
         }
       }
