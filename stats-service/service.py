@@ -818,19 +818,22 @@ class Store:
             return round(up, 1), round(down, 1)
 
         router_host = topo.get('router_host') or (config.get('router_dhcp') or {}).get('host', '') or '192.168.50.1'
+        router_dev_id = ip_to_dev.get(router_host, '')
+        router_mac_hint = router_dev_id[5:].lower() if router_dev_id.startswith('auto:') else ''
         raw_aps = topo.get('aps') or []
         aps = []
         ap_id_by_mac = {}
         primary_ap_id = ''
         ap_macs = set()
+        has_mac_hint = bool(router_mac_hint and any(str(a.get('mac') or '').lower() == router_mac_hint for a in raw_aps))
         for idx, ap in enumerate(raw_aps):
             ap_mac = str(ap.get('mac') or '').lower()
             ap_macs.add(ap_mac)
             ap_id = f'ap:{ap_mac}' if ap_mac else f'ap:{idx}'
             ap_id_by_mac[ap_mac] = ap_id
-            is_primary = bool(ap.get('is_primary'))
+            is_primary = (ap_mac == router_mac_hint) if has_mac_hint else bool(ap.get('is_primary'))
             ap_ip = str(ap.get('ip') or (router_host if is_primary else ''))
-            dev_id = ip_to_dev.get(ap_ip) or (f'auto:{ap_mac}' if f'auto:{ap_mac}' in devices else '')
+            dev_id = (f'auto:{ap_mac}' if f'auto:{ap_mac}' in devices else '') or ip_to_dev.get(ap_ip, '')
             if not ap_ip and dev_id:
                 cand_ips = dev_to_ips.get(dev_id, [])
                 ap_ip = next((a for a in cand_ips if ':' not in a), cand_ips[0] if cand_ips else '')
@@ -843,7 +846,7 @@ class Store:
                 'name': ap_name,
                 'ip': ap_ip,
                 'is_primary': is_primary,
-                'uplink': ap.get('uplink') or ('WAN' if is_primary else '有线回程'),
+                'uplink': 'WAN' if is_primary else (ap.get('uplink') if ap.get('uplink') and ap.get('uplink') != 'WAN' else '有线回程'),
             })
         if not aps:
             primary_ap_id = 'ap:primary'

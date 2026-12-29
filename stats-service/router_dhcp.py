@@ -83,8 +83,13 @@ def _parse_topology_tree(raw_json):
                             ap_info[target_ap]['parent_mac'] = parent_mac
                             ap_info[target_ap]['uplink'] = f'{band} 无线回程'
 
-    # 判定主路由：没有 parent_mac 的第一个 AP（或首个 AP）
-    primary_mac = next((m for m in ap_macs if not ap_info[m]['parent_mac']), ap_macs[0] if ap_macs else '')
+    # 判定主路由：优先选作为其他 AP 上游父节点且自身无 parent_mac 的节点，其次无 parent_mac 的首个 AP
+    parent_set = {info['parent_mac'] for info in ap_info.values() if info['parent_mac']}
+    primary_mac = (
+        next((m for m in ap_macs if m in parent_set and not ap_info[m]['parent_mac']), '')
+        or next((m for m in ap_macs if not ap_info[m]['parent_mac']), '')
+        or (ap_macs[0] if ap_macs else '')
+    )
     aps = []
     for m in ap_macs:
         is_primary = (m == primary_mac)
